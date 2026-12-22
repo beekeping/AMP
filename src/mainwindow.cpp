@@ -1,0 +1,10404 @@
+#include "mainwindow.h"
+#include <QApplication>
+#include <QStyleFactory>
+#include <QStyleHints>
+#include <QPalette>
+#include <QMenuBar>
+#include <QMenu>
+#include <QLabel>
+#include <QHBoxLayout>
+#include <QVBoxLayout>
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QDialog>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QStyledItemDelegate>
+#include <QPainter>
+#include <QPushButton>
+#include <QClipboard>
+#include <QDoubleSpinBox>
+#include <QMimeData>
+#include <QUrl>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QStatusBar>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QScrollBar>
+#include <QPen>
+#include <QBrush>
+#include <QFont>
+#include <QSettings>
+#include <QCoreApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QFile>
+#include <QTextStream>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QDir>
+#include <QtMath>
+#include <QRadioButton>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QSplitter>
+#include <QPixmap>
+#include <QCursor>
+#include <cmath>
+#include <algorithm>
+#include <QGroupBox>
+#include <QCheckBox>
+#include <QGridLayout>
+#include <QTimer>
+#include <QWidgetAction>
+#include <QPainterPath>
+#include <QEnterEvent>
+#include "chartsview.h"
+
+// --- Реализация плашки номера крыла / хоботка SampleBadgeItem ---
+
+SampleBadgeItem::SampleBadgeItem(int number, ShapeType shape, double radius, int fontSize,
+                                 const QColor &fillColor, const QColor &borderColor, const QColor &textColor,
+                                 QGraphicsItem *parent)
+    : QGraphicsPolygonItem(parent),
+      m_number(number),
+      m_shape(shape),
+      m_radius(radius),
+      m_fontSize(fontSize),
+      m_fillColor(fillColor),
+      m_borderColor(borderColor),
+      m_textColor(textColor)
+{
+    setFlag(QGraphicsItem::ItemIgnoresTransformations, true);
+    setZValue(900);
+
+    m_textItem = new QGraphicsSimpleTextItem(QString::number(m_number), this);
+    rebuildGeometry();
+}
+
+void SampleBadgeItem::setNumber(int number)
+{
+    m_number = number;
+    if (m_textItem) {
+        m_textItem->setText(QString::number(m_number));
+        QRectF tr = m_textItem->boundingRect();
+        m_textItem->setPos(-tr.width() / 2.0, -tr.height() / 2.0);
+    }
+    update();
+}
+
+void SampleBadgeItem::updateStyle(ShapeType shape, double radius, int fontSize,
+                                  const QColor &fillColor, const QColor &borderColor, const QColor &textColor)
+{
+    prepareGeometryChange();
+    m_shape = shape;
+    m_radius = radius;
+    m_fontSize = fontSize;
+    m_fillColor = fillColor;
+    m_borderColor = borderColor;
+    m_textColor = textColor;
+    rebuildGeometry();
+    update();
+}
+
+void SampleBadgeItem::rebuildGeometry()
+{
+    QPolygonF hex;
+    for (int i = 0; i < 6; ++i) {
+        double angleRad = qDegreesToRadians(60.0 * i);
+        hex << QPointF(m_radius * std::cos(angleRad), m_radius * std::sin(angleRad));
+    }
+    setPolygon(hex);
+    setPen(QPen(m_borderColor, 1.8));
+    setBrush(QBrush(m_fillColor));
+
+    if (m_textItem) {
+        QFont font("Arial", m_fontSize, QFont::Bold);
+        m_textItem->setFont(font);
+        m_textItem->setBrush(QBrush(m_textColor));
+        m_textItem->setText(QString::number(m_number));
+        QRectF tr = m_textItem->boundingRect();
+        m_textItem->setPos(-tr.width() / 2.0, -tr.height() / 2.0);
+    }
+}
+
+QRectF SampleBadgeItem::boundingRect() const
+{
+    double pad = 2.5;
+    return QRectF(-m_radius - pad, -m_radius - pad, (m_radius + pad) * 2.0, (m_radius + pad) * 2.0);
+}
+
+void SampleBadgeItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *widget)
+{
+    Q_UNUSED(option);
+    Q_UNUSED(widget);
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setPen(QPen(m_borderColor, 1.8));
+    painter->setBrush(QBrush(m_fillColor));
+
+    if (m_shape == Circle) {
+        painter->drawEllipse(QPointF(0.0, 0.0), m_radius, m_radius);
+    } else {
+        painter->drawPolygon(polygon());
+    }
+}
+
+// --- Реализация класса метки MarkerItem ---
+
+MarkerItem::MarkerItem(int number, double radius, int fontSize, const QPointF &textOffset, QGraphicsItem *parent)
+    : QGraphicsEllipseItem(-radius, -radius, radius * 2.0, radius * 2.0, parent)
+{
+    setFlags(QGraphicsItem::ItemIsMovable |
+             QGraphicsItem::ItemIgnoresTransformations);
+setZValue(920);
+    setCursor(Qt::ArrowCursor);
+    setHandlesChildEvents(true);
+    setAcceptHoverEvents(true);
+
+    m_textItem = new QGraphicsSimpleTextItem(QString::number(number), this);
+
+    setFontSize(fontSize);
+    setTextOffset(textOffset);
+    updateVisualState(false);
+}
+
+QRectF MarkerItem::boundingRect() const
+{
+    return QGraphicsEllipseItem::boundingRect().united(childrenBoundingRect());
+}
+
+QPainterPath MarkerItem::shape() const
+{
+    QPainterPath path = QGraphicsEllipseItem::shape();
+    if (m_textItem) {
+        path.addRect(m_textItem->mapRectToParent(m_textItem->boundingRect()));
+    }
+    return path;
+}
+
+void MarkerItem::setAppearance(MarkerShape shape, double penWidth,
+                               const QColor &normalColor, const QColor &selectedColor,
+                               const QColor &normalTextColor, const QColor &selectedTextColor)
+{
+    prepareGeometryChange();
+    m_shape = shape;
+    m_penWidth = penWidth;
+    m_normalColor = normalColor;
+    m_selectedColor = selectedColor;
+    m_normalTextColor = normalTextColor;
+    m_selectedTextColor = selectedTextColor;
+    updateVisualState(m_isHovered);
+}
+
+void MarkerItem::updateVisualState(bool hovered)
+{
+    m_isHovered = hovered;
+    bool active = m_isSelected || m_isHovered;
+    QColor bodyColor = active ? m_selectedColor : m_normalColor;
+    QColor textColor = active ? m_selectedTextColor : m_normalTextColor;
+
+    if (m_shape == Filled) {
+        setPen(QPen(bodyColor, 1.0));
+        setBrush(QBrush(bodyColor));
+    } else {
+        setPen(QPen(bodyColor, m_penWidth));
+        QColor fillColor = bodyColor;
+        fillColor.setAlpha(45);
+        setBrush(QBrush(fillColor));
+    }
+
+    if (m_textItem) {
+        m_textItem->setBrush(QBrush(textColor));
+    }
+    update();
+}
+
+void MarkerItem::hoverEnterEvent(QGraphicsSceneHoverEvent *event)
+{
+    updateVisualState(true);
+    QGraphicsEllipseItem::hoverEnterEvent(event);
+}
+
+void MarkerItem::hoverLeaveEvent(QGraphicsSceneHoverEvent *event)
+{
+    updateVisualState(false);
+    QGraphicsEllipseItem::hoverLeaveEvent(event);
+}
+
+void MarkerItem::setRadius(double radius)
+{
+    prepareGeometryChange();
+    setRect(-radius, -radius, radius * 2.0, radius * 2.0);
+}
+
+void MarkerItem::setFontSize(int fontSize)
+{
+    prepareGeometryChange();
+    QFont font("Arial", fontSize, QFont::Bold);
+    m_textItem->setFont(font);
+}
+
+void MarkerItem::setTextOffset(const QPointF &offset)
+{
+    prepareGeometryChange();
+    m_textItem->setPos(offset);
+}
+
+void MarkerItem::setNumber(int number)
+{
+    prepareGeometryChange();
+    m_textItem->setText(QString::number(number));
+}
+
+void MarkerItem::setSelectedHighlight(bool selected)
+{
+    m_isSelected = selected;
+    updateVisualState(m_isHovered);
+}
+
+// --- Реализация MainWindow ---
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+{
+    setWindowTitle("АМП 1.0.0");
+    resize(1200, 800);
+    setAcceptDrops(true);
+
+    setupActions();
+    setupMenuBar();
+    setupToolBar();
+    setupTabs();
+
+    // Нижняя консоль (отдельный виджет внизу окна вместо нативного QStatusBar)
+    statusBar()->hide();
+
+    m_bottomConsoleLabel = new QLabel(this);
+    m_bottomConsoleLabel->setObjectName("bottomConsole");
+    m_bottomConsoleLabel->setTextFormat(Qt::RichText);
+    m_bottomConsoleLabel->setWordWrap(true);
+    m_bottomConsoleLabel->setContentsMargins(8, 4, 8, 4);
+    m_bottomConsoleLabel->setMinimumHeight(24);
+    m_bottomConsoleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+
+    // Оборачиваем centralWidget и нижнюю консоль в общий вертикальный layout
+    /* QWidget *centralWrapper = new QWidget(this);
+     auto *wrapperLayout = new QVBoxLayout(centralWrapper);
+     wrapperLayout->setContentsMargins(0, 0, 0, 0);
+     wrapperLayout->setSpacing(m_bottomConsoleLabel->fontMetrics().lineSpacing());
+     wrapperLayout->addWidget(m_tabWidget, 1);
+     wrapperLayout->addWidget(m_bottomConsoleLabel, 0);
+     setCentralWidget(centralWrapper);*/
+    QWidget *centralWrapper = new QWidget(this);
+    auto *wrapperLayout = new QVBoxLayout(centralWrapper);
+    wrapperLayout->setContentsMargins(0, 0, 0, 0);
+    wrapperLayout->setSpacing(0);
+    wrapperLayout->addWidget(m_tabWidget, 1);
+    wrapperLayout->addWidget(m_bottomConsoleLabel, 0);
+    setCentralWidget(centralWrapper);
+    setBottomConsoleSections("", "", "");
+    loadSettings();
+    updateZoomActions();
+    m_autosaveTimer = new QTimer(this);
+    connect(m_autosaveTimer, &QTimer::timeout, this, &MainWindow::performAutosave);
+    updateAutosaveTimer();
+
+    QTimer::singleShot(100, this, &MainWindow::checkAndRestoreCrashSession);
+
+}
+
+void MainWindow::setupTabs()
+{
+    m_tabWidget = new QTabWidget(this);
+    m_tabWidget->setMouseTracking(true);
+    m_tabWidget->setFocusPolicy(Qt::NoFocus);
+
+    // --- Вкладка 1: Главное окно ---
+    auto *mainTab = new QWidget(m_tabWidget);
+    auto *mainTabVLayout = new QVBoxLayout(mainTab);
+    mainTabVLayout->setContentsMargins(0, 0, 0, 0);
+    mainTabVLayout->setSpacing(0);
+
+    // Верхняя консоль на всю ширину вкладки над боковой панелью и окном просмотра
+    m_topConsoleLabel = new QLabel(mainTab);
+    m_topConsoleLabel->setObjectName("topConsole");
+    m_topConsoleLabel->setTextFormat(Qt::RichText);
+    m_topConsoleLabel->setWordWrap(true);
+    m_topConsoleLabel->setContentsMargins(8, 4, 8, 4);
+    m_topConsoleLabel->setMinimumHeight(24);
+    m_topConsoleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    m_topConsoleLabel->setText("");
+    mainTabVLayout->addWidget(m_topConsoleLabel, 0);
+
+    auto *workAreaWidget = new QWidget(mainTab);
+    auto *workHLayout = new QHBoxLayout(workAreaWidget);
+    workHLayout->setContentsMargins(0, 0, 0, 0);
+    workHLayout->setSpacing(0);
+
+    m_groupList = new QListWidget(workAreaWidget);
+    m_groupList->setFixedWidth(50);
+    m_groupList->setMouseTracking(true);
+    m_groupList->setFocusPolicy(Qt::NoFocus);
+    m_groupList->setFrameShape(QFrame::NoFrame);
+    m_groupList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_groupList->setVisible(false);
+
+    m_scene = new QGraphicsScene(this);
+    m_view = new QGraphicsView(m_scene, workAreaWidget);
+    m_view->viewport()->setMouseTracking(true);
+    m_view->viewport()->installEventFilter(this);
+    m_view->installEventFilter(this);
+    m_view->setDragMode(QGraphicsView::NoDrag);
+
+    m_view->setRenderHint(QPainter::Antialiasing);
+    m_view->setRenderHint(QPainter::SmoothPixmapTransform);
+    m_view->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    m_view->setTransformationAnchor(QGraphicsView::NoAnchor);
+    m_view->setResizeAnchor(QGraphicsView::NoAnchor);
+    m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setAcceptDrops(false);
+    m_view->setMouseTracking(true);
+
+    connect(m_groupList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        int globalIdx = m_groupList->row(item);
+
+        if (m_batchMode == BatchMode::Merge) {
+            int targetPage = findMergedPageForGlobalSample(globalIdx);
+            if (targetPage < 0 || targetPage >= m_mergedPages.size() || !m_mergedPages[targetPage].hasImage) {
+                return;
+            }
+            if (targetPage != m_currentMergedPageIdx) {
+                loadMergedPage(targetPage, globalIdx);
+                return;
+            }
+            int localIdx = globalIdx - m_mergedPages[targetPage].startSampleIndex;
+            if (localIdx < 0 || localIdx >= m_samples.size()) return;
+            const SampleGroup &grp = m_samples[localIdx];
+            int p6Slot = (grp.wingMarkers.size() == 3) ? 1 : (grp.wingMarkers.size() == 7) ? 4 : 5;
+            QPointF focusPt;
+            bool hasPt = false;
+            if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
+                focusPt = grp.wingMarkers[p6Slot]->pos();
+                hasPt = true;
+            } else {
+                for (MarkerItem *m : grp.wingMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+                if (!hasPt) for (MarkerItem *m : grp.probMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+            }
+            if (hasPt) {
+                m_fitToWindow = false;
+                centerOnClamped(focusPt);
+                updateTopConsoleForSample(localIdx);
+            }
+            return;
+        }
+
+        if (!m_pixmapItem) return;
+        int s = globalIdx;
+        if (s < 0 || s >= m_samples.size()) return;
+
+
+        const SampleGroup &grp = m_samples[s];
+        int p6Slot = (grp.wingMarkers.size() == 3) ? 1
+                   : (grp.wingMarkers.size() == 7) ? 4 : 5;
+
+        QPointF focusPt;
+        bool hasPt = false;
+        if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
+            focusPt = grp.wingMarkers[p6Slot]->pos();
+            hasPt = true;
+        } else {
+            for (MarkerItem *m : grp.wingMarkers) {
+                if (m) { focusPt = m->pos(); hasPt = true; break; }
+            }
+            if (!hasPt) {
+                for (MarkerItem *m : grp.probMarkers) {
+                    if (m) { focusPt = m->pos(); hasPt = true; break; }
+                }
+            }
+        }
+
+        if (hasPt) {
+            m_fitToWindow = false;
+            centerOnClamped(focusPt);
+            updateTopConsoleForSample(s);
+        }
+
+
+    }
+    );
+
+    workHLayout->addWidget(m_groupList, 0);
+    workHLayout->addWidget(m_view, 1);
+    setupCanvasNavButtons();
+    mainTabVLayout->addWidget(workAreaWidget, 1);
+    m_tabWidget->addTab(mainTab, "Главное окно");
+
+
+    // --- Вкладка 2: Эталоны пород ---
+    auto *breedsTab = new QWidget(m_tabWidget);
+    auto *breedsLayout = new QVBoxLayout(breedsTab);
+    breedsLayout->setContentsMargins(6, 6, 6, 6);
+    breedsLayout->setSpacing(6);
+
+    auto *breedsTitle = new QLabel("Диапазоны изменения эталонных параметров", breedsTab);
+    breedsTitle->setAlignment(Qt::AlignCenter);
+    QFont breedsTitleFont = breedsTitle->font();
+    breedsTitleFont.setPointSize(16);
+    breedsTitle->setFont(breedsTitleFont);
+    breedsLayout->addWidget(breedsTitle);
+
+    m_breedsTable = new QTableWidget(0, 11, breedsTab);
+    m_breedsTable->setMouseTracking(true);
+    m_breedsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_breedsTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_breedsTable->setWordWrap(true);
+    m_breedsTable->setShowGrid(true);
+    m_breedsTable->setGridStyle(Qt::SolidLine);
+    m_breedsTable->setFrameShape(QFrame::Box);
+    m_breedsTable->setLineWidth(1);
+    m_breedsTable->setStyleSheet(
+                "QTableWidget {"
+                "  gridline-color: #777777;"
+                "  border: 1px solid #777777;"
+                "}"
+                );
+    class BreedsGridDelegate : public QStyledItemDelegate {
+    public:
+        explicit BreedsGridDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
+        void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+            QStyledItemDelegate::paint(painter, option, index);
+            painter->save();
+            painter->setPen(QPen(QColor("#777777"), 1));
+            if (index.row() == 0) {
+                painter->drawLine(option.rect.topLeft(), option.rect.topRight());
+            }
+            if (index.column() == 0) {
+                painter->drawLine(option.rect.topLeft(), option.rect.bottomLeft());
+            }
+            painter->drawLine(option.rect.topRight(), option.rect.bottomRight());
+            painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+            painter->restore();
+        }
+    };
+    m_breedsTable->setItemDelegate(new BreedsGridDelegate(m_breedsTable));
+    m_breedsTable->horizontalHeader()->setVisible(false);
+    m_breedsTable->verticalHeader()->setVisible(false);
+    m_breedsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+
+    m_breedsTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_breedsTable, &QTableWidget::customContextMenuRequested,
+            this, &MainWindow::onBreedsTableContextMenu);
+    m_breedsTable->installEventFilter(this);
+    m_breedsTable->viewport()->installEventFilter(this);
+    connect(m_breedsTable, &QTableWidget::cellEntered, this, [this](int row, int col) {
+        updateBreedsHoverHighlight(row, col);
+    });
+    connect(m_breedsTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
+        if (m_breedsEditMode == BreedsEditMode::EditRow && row == m_breedsActiveRow && col >= 1 && col <= 10) {
+            if (auto *it = m_breedsTable->item(row, col)) {
+                m_breedsCellBackupText = it->text();
+            }
+        }
+    });
+    connect(m_breedsTable, &QTableWidget::cellChanged, this, &MainWindow::onBreedsCellChanged);
+    breedsLayout->addWidget(m_breedsTable, 1);
+
+    m_breedsHintLabel = new QLabel(breedsTab);
+    m_breedsHintLabel->setTextFormat(Qt::RichText);
+    m_breedsHintLabel->setWordWrap(true);
+    m_breedsHintLabel->setContentsMargins(2, 4, 2, 2);
+    resetBreedsHintText();
+    breedsLayout->addWidget(m_breedsHintLabel, 0);
+
+    m_tabWidget->addTab(breedsTab, "Эталоны пород");
+
+    // --- Вкладка 3: Результаты ---
+    auto *resultsTab = new QWidget(m_tabWidget);
+    auto *resultsLayout = new QVBoxLayout(resultsTab);
+    resultsLayout->setContentsMargins(6, 6, 6, 6);
+
+    m_resultsSplitter = new QSplitter(Qt::Horizontal, resultsTab);
+    m_resultsSplitter->setSizes({ 600, 600 });
+    connect(m_resultsSplitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        fitResultsTablesToSplitter();
+        captureResultsLayoutState();
+    });
+
+    m_leftResWidget = new QWidget(m_resultsSplitter);
+    auto *leftResLayout = new QVBoxLayout(m_leftResWidget);
+    leftResLayout->setContentsMargins(0, 0, 4, 0);
+    auto *titleLeft = new QLabel("Результаты морфометрии", m_leftResWidget);
+    titleLeft->setAlignment(Qt::AlignCenter);
+    titleLeft->setWordWrap(true);
+    titleLeft->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    QFont titleFont = titleLeft->font();
+    titleFont.setPointSize(13);
+    titleLeft->setFont(titleFont);
+
+
+
+    m_resultsTable = new QTableWidget(m_leftResWidget);
+    m_resultsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_resultsTable->horizontalHeader()->setVisible(false);
+    m_resultsTable->verticalHeader()->setVisible(false);
+    m_resultsTable->setMouseTracking(true);
+    m_resultsTable->viewport()->setMouseTracking(true);
+    m_resultsTable->viewport()->installEventFilter(this);
+
+    leftResLayout->addWidget(titleLeft);
+    leftResLayout->addWidget(m_resultsTable);
+
+    m_rightResWidget = new QWidget(m_resultsSplitter);
+    auto *rightResLayout = new QVBoxLayout(m_rightResWidget);
+    rightResLayout->setContentsMargins(4, 0, 0, 0);
+    rightResLayout->setSpacing(6);
+
+    auto *rightHeaderLayout = new QHBoxLayout();
+
+    auto *titleRight = new QLabel("Анализ результатов исследований по методике А. Карташева", m_rightResWidget);
+    titleRight->setAlignment(Qt::AlignCenter);
+    titleRight->setWordWrap(true);
+    titleRight->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    titleRight->setFont(titleFont);
+
+    auto *kartashevInfoBtn = new QPushButton("Примечания и критерии...", m_rightResWidget);
+    kartashevInfoBtn->setCursor(Qt::PointingHandCursor);
+    kartashevInfoBtn->setToolTip("Показать методику начисления баллов и критерии оценки семьи");
+    connect(kartashevInfoBtn, &QPushButton::clicked, this, [this]() {
+        QDialog dlg(this);
+        dlg.setWindowTitle("Методика оценки и примечания (А. Карташев)");
+        dlg.setMinimumWidth(680);
+        auto *lay = new QVBoxLayout(&dlg);
+        lay->setContentsMargins(14, 14, 14, 14);
+        lay->setSpacing(10);
+
+        auto *infoLabel = new QLabel(&dlg);
+        infoLabel->setWordWrap(true);
+        infoLabel->setTextFormat(Qt::RichText);
+        infoLabel->setText(
+                    "<h3>1. Порядок начисления баллов по показателям</h3>"
+                    "<ul>"
+                    "<li><b>Неидентифицированные (помесные) образцы:</b> за каждые 5 % (после округления) начисляется <b>−1 балл</b>.</li>"
+                    "<li><b>Соответствие признакам превалирующей породы:</b> за 100 % начисляется <b>+5 баллов</b>; за каждые 10 % снижения начисляется <b>−1 балл</b>.</li>"
+                    "<li><b>Целостность семьи по кубитальному индексу:</b> идеальная — Cv до 12,5 % (<b>2 балла</b>); нормальная — от 12,5 до 20,0 % (<b>1 балл</b>); не обеспечена — более 20,0 % (<b>0 баллов</b>).</li>"
+                    "<li><b>Целостность семьи по гантельному индексу:</b> идеальная — Cv до 6,5 % (<b>2 балла</b>); нормальная — от 6,5 до 7,5 % (<b>1 балл</b>); не обеспечена — более 7,5 % (<b>0 баллов</b>).</li>"
+                    "<li><b>Степень гибридизации (по каждому признаку):</b> отсутствует (<b>3 балла</b>), несущественная (<b>2 балла</b>), в допустимых пределах (<b>1 балл</b>), гибрид (<b>0 баллов</b>).</li>"
+                    "</ul>"
+                    "<h3>2. Критерии оценки вариантов использования семьи по сумме баллов</h3>"
+                    "<ul>"
+                    "<li><b>Не менее 17 баллов</b> — возможно использование в качестве родоначальницы линии;</li>"
+                    "<li><b>От 15 до 17 баллов</b> — возможно использование в качестве одной из семей репродуктора маток;</li>"
+                    "<li><b>От 10 до 15 баллов</b> — семья пригодна для дальнейшей селекции;</li>"
+                    "<li><b>От 5 до 10 баллов</b> — вывод маток себе и друзьям;</li>"
+                    "<li><b>Менее 5 баллов</b> — семья не пригодна для вывода маток.</li>"
+                    "</ul>"
+                    );
+
+        lay->addWidget(infoLabel);
+        auto *closeBtn = new QPushButton("Закрыть", &dlg);
+        closeBtn->setDefault(true);
+        connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+        auto *btnBox = new QHBoxLayout();
+        btnBox->addStretch();
+        btnBox->addWidget(closeBtn);
+        lay->addLayout(btnBox);
+        dlg.exec();
+    });
+    rightHeaderLayout->addWidget(titleRight, 1);
+    rightHeaderLayout->addWidget(kartashevInfoBtn, 0);
+    m_kartashevTable = new QTableWidget(m_rightResWidget);
+    m_kartashevTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_kartashevTable->horizontalHeader()->setVisible(false);
+    m_kartashevTable->verticalHeader()->setVisible(false);
+    m_kartashevTable->setMouseTracking(true);
+    m_kartashevTable->viewport()->setMouseTracking(true);
+    m_kartashevTable->viewport()->installEventFilter(this);
+    m_kartashevGauge = new GaugeWidget(m_rightResWidget);
+    m_kartashevGauge->setMinimumHeight(230);
+    rightResLayout->addLayout(rightHeaderLayout, 0);
+    rightResLayout->addWidget(m_kartashevTable, 0);
+    rightResLayout->addWidget(m_kartashevGauge, 1);
+    resultsLayout->addWidget(m_resultsSplitter);
+    m_tabWidget->addTab(resultsTab, "Результаты");
+    // Обновляем нижнюю консоль при переключении вкладок
+    // Обновляем нижнюю консоль и видимость панели инструментов при переключении вкладок
+    connect(m_tabWidget, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (idx != 1 && m_tabWidget->isTabVisible(1)) {
+            if (m_breedsEditMode != BreedsEditMode::None) {
+                cancelBreedsOperation();
+            }
+            m_tabWidget->setTabVisible(1, false);
+        }
+
+        if (m_toolBar) {
+            bool showBar = (idx != 1 && idx != 2 && idx != 3) && (!m_toggleToolBarAct || m_toggleToolBarAct->isChecked());
+            m_toolBar->setVisible(showBar);
+        }
+
+        updateZoomActions();
+
+        if (idx == 0 && !m_pixmapItem && m_placeholderPixmapItem) {
+            QTimer::singleShot(0, this, [this]() { fitPlaceholderImage(); });
+        }
+        if (idx == 2) {
+            QTimer::singleShot(0, this, [this]() { fitResultsTablesToSplitter(); });
+        }
+        updateBottomConsoleContext();
+    });
+
+
+
+
+    // --- Вкладка 4: Графики ---
+    m_chartsWidget = new AnalysisChartsWidget(m_tabWidget);
+    connect(m_chartsWidget, &AnalysisChartsWidget::bottomHintChanged, this,
+            [this](const QString &leftTxt, const QString &rightTxt, const QString &secondCenterTxt) {
+        m_chartsHintLeft = leftTxt;
+        m_chartsHintRight = rightTxt;
+        m_chartsHintSecondCenter = secondCenterTxt;
+        if (m_tabWidget && m_tabWidget->currentIndex() == 3) {
+            updateBottomConsoleContext();
+        }
+    });
+    connect(m_chartsWidget, &AnalysisChartsWidget::pieSettingsChanged, this,
+            [this](const PieChartSettings &, const PieChartSettings &) {
+        saveSettings();
+    });
+    m_tabWidget->addTab(m_chartsWidget, "Графики");
+
+
+}
+
+void MainWindow::keyPressEvent(QKeyEvent *event)
+{
+    if (m_tabWidget && m_tabWidget->currentIndex() == 3 && m_chartsWidget && m_chartsWidget->isFullscreen()) {
+        m_chartsWidget->exitFullscreen();
+        return;
+    }
+    if (!m_tabWidget || m_tabWidget->currentIndex() == 0) {
+        if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
+            int delta = (event->key() == Qt::Key_Right) ? 1 : -1;
+            if (m_batchMode == BatchMode::Merge) {
+                navigateMergedPage(delta);
+                return;
+            }
+            if (m_batchMode == BatchMode::Separate) {
+                navigateSeparateFile(delta);
+                return;
+            }
+        }
+        if (event->key() == Qt::Key_Up || event->key() == Qt::Key_Down) {
+            int delta = (event->key() == Qt::Key_Down) ? 1 : -1;
+            if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                navigateSeparateInnerPage(delta);
+                return;
+            }
+        }
+    }
+
+    if (event->key() == Qt::Key_Delete) {
+
+        bool hasSelectionRect = (m_selectionRectItem && m_selectionRectItem->isVisible());
+        if (!m_selectedMarkers.isEmpty() || hasSelectionRect) {
+            removeSelectedMarkers();
+            return;
+        }
+    }
+    if (event->key() == Qt::Key_Escape) {
+        if (m_tabWidget && m_tabWidget->currentIndex() == 1) {
+            if (m_breedsEditMode != BreedsEditMode::None) {
+                cancelBreedsOperation();
+            }
+            return;
+        }
+        if (!m_selectedMarkers.isEmpty() || (m_selectionRectItem && m_selectionRectItem->isVisible())) {
+            clearMarkerSelection();
+            setTopConsoleText("Выделение меток снято");
+            return;
+        }
+
+        if (m_workMode != WorkMode::Mark) {
+            m_modeMarkAct->setChecked(true);
+            setWorkMode(WorkMode::Mark);
+            return;
+        }
+    }
+    QMainWindow::keyPressEvent(event);
+}
+void MainWindow::loadSettings()
+{
+    const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    QDir().mkpath(configDir);
+    const QString iniPath = configDir + "/settings.ini";
+    QSettings settings(iniPath, QSettings::IniFormat);
+    const QString defaultDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+
+    // Вид и положение меток
+    m_markerRadius = settings.value("Markers/Radius", 10).toInt();
+    m_markerFontSize = settings.value("Markers/FontSize", 14).toInt();
+    m_markerOffsetX = settings.value("Markers/OffsetX", 12).toInt();
+    m_markerOffsetY = settings.value("Markers/OffsetY", -20).toInt();
+    m_markerShape = settings.value("Markers/Shape", 0).toInt();
+    m_markerPenWidth = settings.value("Markers/PenWidth", 2.0).toDouble();
+    m_markerNormalColor = QColor(settings.value("Markers/NormalColor", "#ff0000").toString());
+    m_markerSelectedColor = QColor(settings.value("Markers/SelectedColor", "#0078d7").toString());
+    m_markerNormalTextColor = QColor(settings.value("Markers/NormalTextColor", "#ff0000").toString());
+    m_markerSelectedTextColor = QColor(settings.value("Markers/SelectedTextColor", "#0078d7").toString());
+
+    int schemeIndex = settings.value("Markers/SchemeIndex", 4).toInt();
+    if (schemeIndex >= 0 && schemeIndex < m_schemeCombo->count()) {
+        m_schemeCombo->setCurrentIndex(schemeIndex);
+        m_prevSchemeIdx = m_schemeCombo->currentIndex();
+    }
+
+    int themeVal = settings.value("View/Theme", static_cast<int>(AppTheme::Dark)).toInt();
+    AppTheme savedTheme = static_cast<AppTheme>(themeVal);
+    if (savedTheme == AppTheme::Light) {
+        m_themeLightAct->setChecked(true);
+    } else if (savedTheme == AppTheme::System) {
+        m_themeSystemAct->setChecked(true);
+    } else {
+        m_themeDarkAct->setChecked(true);
+    }
+    applyTheme(savedTheme);
+
+    m_cursorStyle = settings.value("View/CursorStyle", 0).toInt();
+    applyCursorStyle(m_cursorStyle);
+
+    m_lastOpenDir = settings.value("Paths/LastOpenDir", defaultDir).toString();
+    m_lastSaveDir = settings.value("Paths/LastSaveDir", defaultDir).toString();
+
+    // Нумерация крыльев
+    m_wingBadgeShape = settings.value("Badges/WingShape", 0).toInt();
+    m_wingBadgeRadius = settings.value("Badges/WingRadius", 16).toInt();
+    m_wingBadgeFontSize = settings.value("Badges/WingFontSize", 12).toInt();
+    m_wingBadgeOpacity = settings.value("Badges/WingOpacity", 100).toInt();
+    m_wingBadgeFillColor = QColor(settings.value("Badges/WingFillColor", "#FFD54F").toString());
+    m_wingBadgeBorderColor = QColor(settings.value("Badges/WingBorderColor", "#222222").toString());
+    m_wingBadgeTextColor = QColor(settings.value("Badges/WingTextColor", "#111111").toString());
+    m_wingBadgeOffsetX = settings.value("Badges/WingOffsetX", 0).toInt();
+    m_wingBadgeOffsetY = settings.value("Badges/WingOffsetY", 0).toInt();
+
+    // Нумерация хоботков
+    m_probBadgeShape = settings.value("Badges/ProbShape", 0).toInt();
+    m_probBadgeRadius = settings.value("Badges/ProbRadius", 16).toInt();
+    m_probBadgeFontSize = settings.value("Badges/ProbFontSize", 12).toInt();
+    m_probBadgeOpacity = settings.value("Badges/ProbOpacity", 100).toInt();
+    m_probBadgeFillColor = QColor(settings.value("Badges/ProbFillColor", "#FFD54F").toString());
+    m_probBadgeBorderColor = QColor(settings.value("Badges/ProbBorderColor", "#222222").toString());
+    m_probBadgeTextColor = QColor(settings.value("Badges/ProbTextColor", "#111111").toString());
+    m_probPosPercent = settings.value("Badges/ProbPosPercent", 75).toInt();
+    m_probBadgeOffsetX = settings.value("Badges/ProbOffsetX", 0).toInt();
+    m_probBadgeOffsetY = settings.value("Badges/ProbOffsetY", 0).toInt();
+
+    // Разрешение сканера
+    m_autoDetectDpi = settings.value("Scanner/AutoDetectDpi", true).toBool();
+    m_manualDpiX = settings.value("Scanner/ManualDpiX", 600.0).toDouble();
+    m_manualDpiY = settings.value("Scanner/ManualDpiY", 600.0).toDouble();
+    m_keepZoomPointAtEdges = settings.value("View/KeepZoomPointAtEdges", true).toBool();
+    m_autosaveIntervalSec = settings.value("Autosave/IntervalSec", 60).toInt();
+    m_autosaveDisabled    = settings.value("Autosave/Disabled", false).toBool();
+
+    applyEffectiveDpi();
+    // Геометрия таблиц и сплиттера на вкладке «Результаты»
+    m_persistedSplitterState = settings.value("ResultsLayout/SplitterState").toByteArray();
+    if (m_resultsSplitter) {
+        if (!m_persistedSplitterState.isEmpty()) {
+            m_resultsSplitter->restoreState(m_persistedSplitterState);
+        } else {
+            m_resultsSplitter->setSizes({ 600, 600 });
+        }
+    }
+
+    m_persistedLeftHeaderH = settings.value("ResultsLayout/LeftHeaderH", 42).toInt();
+    const QStringList leftFooterStr = settings.value("ResultsLayout/LeftFooterH").toStringList();
+    if (leftFooterStr.size() == 6) {
+        for (int i = 0; i < 6; ++i) {
+            m_persistedLeftFooterH[i] = qMax(18, leftFooterStr[i].toInt());
+        }
+    }
+
+    for (int cols = 3; cols <= 6; ++cols) {
+        const QStringList wList = settings.value(QString("ResultsLayout/LeftColWidths_%1").arg(cols)).toStringList();
+        if (wList.size() == cols) {
+            QVector<int> wVec(cols);
+            for (int c = 0; c < cols; ++c) wVec[c] = qMax(30, wList[c].toInt());
+            m_persistedLeftColWidths[cols] = wVec;
+        }
+    }
+
+    const QStringList rightColsStr = settings.value("ResultsLayout/RightColWidths").toStringList();
+    if (rightColsStr.size() == 3) {
+        for (int c = 0; c < 3; ++c) m_persistedRightColWidths[c] = qMax(30, rightColsStr[c].toInt());
+    }
+
+    const QStringList rightRowsStr = settings.value("ResultsLayout/RightRowHeights").toStringList();
+    if (rightRowsStr.size() == 11) {
+        for (int r = 0; r < 11; ++r) m_persistedRightRowHeights[r] = qMax(18, rightRowsStr[r].toInt());
+    }
+
+    loadBreedsFromSettings();
+    rebuildBreedsTable();
+    if (m_chartsWidget) {
+        PieChartSettings actCfg;
+        actCfg.pieSize         = settings.value("Charts/ActualPieSize", 0.54).toDouble();
+        actCfg.legLengthFactor = settings.value("Charts/ActualPieLeg", 0.16).toDouble();
+        actCfg.fontPixelSize   = settings.value("Charts/ActualPieFont", 11).toInt();
+        actCfg.posX            = settings.value("Charts/ActualPiePosX", 0.50).toDouble();
+        actCfg.posY            = settings.value("Charts/ActualPiePosY", 0.50).toDouble();
+
+        PieChartSettings probCfg;
+        probCfg.pieSize         = settings.value("Charts/ProbPieSize", 0.54).toDouble();
+        probCfg.legLengthFactor = settings.value("Charts/ProbPieLeg", 0.16).toDouble();
+        probCfg.fontPixelSize   = settings.value("Charts/ProbPieFont", 11).toInt();
+        probCfg.posX            = settings.value("Charts/ProbPiePosX", 0.50).toDouble();
+        probCfg.posY            = settings.value("Charts/ProbPiePosY", 0.50).toDouble();
+
+        m_chartsWidget->setPieSettings(actCfg, probCfg);
+    }
+
+}
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (QWidget *fw = QApplication::focusWidget()) {
+        fw->clearFocus();
+    }
+    clearSessionLock();
+    if (m_fullscreenResultsTable != 0) {
+        toggleResultsTableFullscreen(m_fullscreenResultsTable);
+    }
+    saveSettings();
+    QMainWindow::closeEvent(event);
+}
+
+
+void MainWindow::saveSettings()
+{
+    captureResultsLayoutState();
+    const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    QDir().mkpath(configDir);
+    const QString iniPath = configDir + "/settings.ini";
+    QSettings settings(iniPath, QSettings::IniFormat);
+
+    // Вид и положение меток
+    settings.setValue("Markers/Radius", m_markerRadius);
+    settings.setValue("Markers/FontSize", m_markerFontSize);
+    settings.setValue("Markers/OffsetX", m_markerOffsetX);
+    settings.setValue("Markers/OffsetY", m_markerOffsetY);
+    settings.setValue("Markers/Shape", m_markerShape);
+    settings.setValue("Markers/PenWidth", m_markerPenWidth);
+    settings.setValue("Markers/NormalColor", m_markerNormalColor.name());
+    settings.setValue("Markers/SelectedColor", m_markerSelectedColor.name());
+    settings.setValue("Markers/NormalTextColor", m_markerNormalTextColor.name());
+    settings.setValue("Markers/SelectedTextColor", m_markerSelectedTextColor.name());
+    settings.setValue("Markers/SchemeIndex", m_schemeCombo->currentIndex());
+
+    settings.setValue("View/Theme", static_cast<int>(m_currentTheme));
+    settings.setValue("View/CursorStyle", m_cursorStyle);
+    settings.setValue("Paths/LastOpenDir", m_lastOpenDir);
+    settings.setValue("Paths/LastSaveDir", m_lastSaveDir);
+
+    // Нумерация крыльев
+    settings.setValue("Badges/WingShape", m_wingBadgeShape);
+    settings.setValue("Badges/WingRadius", m_wingBadgeRadius);
+    settings.setValue("Badges/WingFontSize", m_wingBadgeFontSize);
+    settings.setValue("Badges/WingOpacity", m_wingBadgeOpacity);
+    settings.setValue("Badges/WingFillColor", m_wingBadgeFillColor.name());
+    settings.setValue("Badges/WingBorderColor", m_wingBadgeBorderColor.name());
+    settings.setValue("Badges/WingTextColor", m_wingBadgeTextColor.name());
+    settings.setValue("Badges/WingOffsetX", m_wingBadgeOffsetX);
+    settings.setValue("Badges/WingOffsetY", m_wingBadgeOffsetY);
+
+    // Нумерация хоботков
+    settings.setValue("Badges/ProbShape", m_probBadgeShape);
+    settings.setValue("Badges/ProbRadius", m_probBadgeRadius);
+    settings.setValue("Badges/ProbFontSize", m_probBadgeFontSize);
+    settings.setValue("Badges/ProbOpacity", m_probBadgeOpacity);
+    settings.setValue("Badges/ProbFillColor", m_probBadgeFillColor.name());
+    settings.setValue("Badges/ProbBorderColor", m_probBadgeBorderColor.name());
+    settings.setValue("Badges/ProbTextColor", m_probBadgeTextColor.name());
+    settings.setValue("Badges/ProbPosPercent", m_probPosPercent);
+    settings.setValue("Badges/ProbOffsetX", m_probBadgeOffsetX);
+    settings.setValue("Badges/ProbOffsetY", m_probBadgeOffsetY);
+
+    // Разрешение сканера
+    settings.setValue("Scanner/AutoDetectDpi", m_autoDetectDpi);
+    settings.setValue("Scanner/ManualDpiX", m_manualDpiX);
+    settings.setValue("Scanner/ManualDpiY", m_manualDpiY);
+    settings.setValue("View/KeepZoomPointAtEdges", m_keepZoomPointAtEdges);
+
+
+    // Геометрия таблиц и сплиттера на вкладке «Результаты»
+    if (!m_persistedSplitterState.isEmpty()) {
+        settings.setValue("ResultsLayout/SplitterState", m_persistedSplitterState);
+    }
+    settings.setValue("ResultsLayout/LeftHeaderH", m_persistedLeftHeaderH);
+
+    QStringList leftFooterStr;
+    for (int h : m_persistedLeftFooterH) leftFooterStr << QString::number(h);
+    settings.setValue("ResultsLayout/LeftFooterH", leftFooterStr);
+
+    for (auto it = m_persistedLeftColWidths.constBegin(); it != m_persistedLeftColWidths.constEnd(); ++it) {
+        QStringList wList;
+        for (int w : it.value()) wList << QString::number(w);
+        settings.setValue(QString("ResultsLayout/LeftColWidths_%1").arg(it.key()), wList);
+    }
+
+    QStringList rightColsStr;
+    for (int w : m_persistedRightColWidths) rightColsStr << QString::number(w);
+    settings.setValue("ResultsLayout/RightColWidths", rightColsStr);
+
+    QStringList rightRowsStr;
+    for (int h : m_persistedRightRowHeights) rightRowsStr << QString::number(h);
+    settings.setValue("ResultsLayout/RightRowHeights", rightRowsStr);
+    settings.setValue("Autosave/IntervalSec", m_autosaveIntervalSec);
+    settings.setValue("Autosave/Disabled", m_autosaveDisabled);
+
+    saveBreedsToSettings();
+    if (m_chartsWidget) {
+        PieChartSettings actCfg = m_chartsWidget->actualPieSettings();
+        settings.setValue("Charts/ActualPieSize", actCfg.pieSize);
+        settings.setValue("Charts/ActualPieLeg",  actCfg.legLengthFactor);
+        settings.setValue("Charts/ActualPieFont", actCfg.fontPixelSize);
+        settings.setValue("Charts/ActualPiePosX", actCfg.posX);
+        settings.setValue("Charts/ActualPiePosY", actCfg.posY);
+
+        PieChartSettings probCfg = m_chartsWidget->probabilisticPieSettings();
+        settings.setValue("Charts/ProbPieSize", probCfg.pieSize);
+        settings.setValue("Charts/ProbPieLeg",  probCfg.legLengthFactor);
+        settings.setValue("Charts/ProbPieFont", probCfg.fontPixelSize);
+        settings.setValue("Charts/ProbPiePosX", probCfg.posX);
+        settings.setValue("Charts/ProbPiePosY", probCfg.posY);
+    }
+
+}
+
+void MainWindow::applyTheme(AppTheme theme)
+{
+
+    qApp->setStyle(QStyleFactory::create("Fusion"));
+    if (theme == AppTheme::System) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        qApp->styleHints()->unsetColorScheme();
+#endif
+        qApp->setPalette(QPalette());
+    } else if (theme == AppTheme::Light) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        qApp->styleHints()->setColorScheme(Qt::ColorScheme::Light);
+#endif
+        QPalette lightPal;
+        lightPal.setColor(QPalette::Window, QColor(240, 240, 240));
+        lightPal.setColor(QPalette::WindowText, Qt::black);
+        lightPal.setColor(QPalette::Base, Qt::white);
+        lightPal.setColor(QPalette::AlternateBase, QColor(245, 245, 245));
+        lightPal.setColor(QPalette::ToolTipBase, Qt::white);
+        lightPal.setColor(QPalette::ToolTipText, Qt::black);
+        lightPal.setColor(QPalette::Text, Qt::black);
+        lightPal.setColor(QPalette::Button, QColor(240, 240, 240));
+        lightPal.setColor(QPalette::ButtonText, Qt::black);
+        lightPal.setColor(QPalette::BrightText, Qt::red);
+        lightPal.setColor(QPalette::Highlight, QColor(0, 120, 215));
+        lightPal.setColor(QPalette::HighlightedText, Qt::white);
+        qApp->setPalette(lightPal);
+    } else if (theme == AppTheme::Dark) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        qApp->styleHints()->setColorScheme(Qt::ColorScheme::Dark);
+#endif
+        QPalette darkPal;
+        darkPal.setColor(QPalette::Window, QColor(45, 45, 48));
+        darkPal.setColor(QPalette::WindowText, Qt::white);
+        darkPal.setColor(QPalette::Base, QColor(30, 30, 30));
+        darkPal.setColor(QPalette::AlternateBase, QColor(45, 45, 48));
+        darkPal.setColor(QPalette::ToolTipBase, QColor(45, 45, 48));
+        darkPal.setColor(QPalette::ToolTipText, Qt::white);
+        darkPal.setColor(QPalette::Text, Qt::white);
+        darkPal.setColor(QPalette::Button, QColor(55, 55, 58));
+        darkPal.setColor(QPalette::ButtonText, Qt::white);
+        darkPal.setColor(QPalette::BrightText, Qt::red);
+        darkPal.setColor(QPalette::Highlight, QColor(0, 120, 215));
+        darkPal.setColor(QPalette::HighlightedText, Qt::white);
+        darkPal.setColor(QPalette::Disabled, QPalette::Text, QColor(127, 127, 127));
+        darkPal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(127, 127, 127));
+        qApp->setPalette(darkPal);
+    }
+
+    bool isDark = (theme == AppTheme::Dark);
+    if (theme == AppTheme::System) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#else
+        isDark = (qApp->palette().color(QPalette::Window).lightness() < 128);
+#endif
+    }
+    if (m_chartsWidget) {
+        m_chartsWidget->setTheme(isDark);
+    }
+
+    m_currentTheme = theme;
+    if (m_groupList) {
+        const QColor borderCol = isDark ? QColor("#FFFFFF") : QColor("#333333");
+
+        class GroupListDelegate : public QStyledItemDelegate {
+        public:
+            QColor borderColor;
+            explicit GroupListDelegate(const QColor &bCol, QObject *parent = nullptr)
+                : QStyledItemDelegate(parent), borderColor(bCol) {}
+            void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+                painter->save();
+                QRect r = option.rect.adjusted(1, 1, -1, -1);
+
+                bool isSelected = (option.state & QStyle::State_Selected);
+                bool isHovered  = (option.state & QStyle::State_MouseOver);
+                bool isEnabled  = (option.state & QStyle::State_Enabled);
+
+                QVariant bgVar = index.data(Qt::BackgroundRole);
+                QVariant fgVar = index.data(Qt::ForegroundRole);
+                bool hasCustomBg = bgVar.isValid() && bgVar.canConvert<QBrush>();
+
+                QColor bgColor("#F4F4F4");
+                QColor fgColor("#1E1E1E");
+
+                if (hasCustomBg) {
+                    bgColor = bgVar.value<QBrush>().color();
+                    fgColor = fgVar.isValid() ? fgVar.value<QBrush>().color() : Qt::white;
+                    if (isSelected) {
+                        bgColor = bgColor.darker(120);
+                    } else if (isHovered) {
+                        bgColor = bgColor.lighter(112);
+                    }
+                } else if (!isEnabled) {
+                    bgColor = QColor(160, 160, 160, 65);
+                    fgColor = QColor("#888888");
+                } else if (isSelected) {
+                    bgColor = QColor("#0078D7");
+                    fgColor = Qt::white;
+                } else if (isHovered) {
+                    bgColor = QColor("#E2E8F0");
+                }
+
+                painter->setRenderHint(QPainter::Antialiasing, true);
+                painter->setPen(QPen(isEnabled ? borderColor : QColor("#777777"), isSelected ? 1.5 : 1.0));
+                painter->setBrush(bgColor);
+                painter->drawRoundedRect(r, 2, 2);
+
+                painter->setPen(fgColor);
+                painter->setFont(option.font);
+                painter->drawText(r, Qt::AlignCenter, index.data(Qt::DisplayRole).toString());
+                painter->restore();
+            }
+        };
+
+        m_groupList->setStyleSheet("QListWidget { padding: 1px; }");
+        delete m_groupList->itemDelegate();
+        m_groupList->setItemDelegate(new GroupListDelegate(borderCol, m_groupList));
+        updateGroupListHighlights();
+
+    }
+
+
+
+    if (m_topConsoleLabel) {
+        const QString topBg = isDark ? "#38383D" : "#F8F9FA";
+        const QString topFg = isDark ? "#EAEAEA" : "#1E1E1E";
+        const QString topBorder = isDark ? "#525258" : "#D0D4DC";
+        m_topConsoleLabel->setStyleSheet(QString(
+                                             "QLabel#topConsole {"
+                                             "  background-color: %1;"
+                                             "  color: %2;"
+                                             "  border-bottom: 1px solid %3;"
+                                             "}"
+                                             ).arg(topBg, topFg, topBorder));
+    }
+
+    if (m_bottomConsoleLabel) {
+        const QString botBg = isDark ? "#38383D" : "#F8F9FA";
+        const QString botFg = isDark ? "#EAEAEA" : "#1E1E1E";
+        const QString botBorder = isDark ? "#525258" : "#D0D4DC";
+        m_bottomConsoleLabel->setStyleSheet(QString(
+                                                "QLabel#bottomConsole {"
+                                                "  background-color: %1;"
+                                                "  color: %2;"
+                                                "  border-top: 1px solid %3;"
+                                                "}"
+                                                ).arg(botBg, botFg, botBorder));
+    }
+
+    setDropHighlight(false);
+
+    if (!m_currentOpenedFilePath.isEmpty() && (!m_tabWidget || m_tabWidget->currentIndex() != 1)) {
+        if (m_currentOpenedFilePath.endsWith(".tps", Qt::CaseInsensitive)) {
+            const QString badgeBg =  isDark ? "#52525B" : "#DCE0E7";//цвет плашки
+            const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+            const QString tpsName = QFileInfo(m_currentOpenedFilePath).fileName().toHtmlEscaped();
+            setBottomConsoleSections(
+                        QString("Режим: <span style='background-color: %1; color: %2;'>&nbsp;Обработка отдельного файла&nbsp;</span>.&nbsp; "
+                                "Открыт файл: <span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                        .arg(badgeBg, badgeFg, tpsName),
+                        "",
+                        ""
+                        );
+        } else {
+            updateBottomConsoleFileStatus(m_currentOpenedFilePath, m_currentImagePath, m_pixmapItem != nullptr);
+        }
+    }
+
+
+    if (m_pixmapItem && m_markers.isEmpty() && m_workMode == WorkMode::Mark) {
+        updateTopConsoleIdleStatus();
+    }
+    if (m_kartashevGauge) {
+        int gaugeThemeId = 2; // Системная
+        if (theme == AppTheme::Light) gaugeThemeId = 0;
+        else if (theme == AppTheme::Dark) gaugeThemeId = 1;
+        m_kartashevGauge->setTheme(gaugeThemeId);
+    }
+    const QColor tblBaseBg = isDark ? QColor(30, 30, 32)   : QColor(255, 255, 255);
+    const QColor tblTextFg = isDark ? QColor(235, 235, 235) : QColor(20, 20, 20);
+    const QString gridCol  = isDark ? "#55555A" : "#888888";
+
+    auto applyStatusColors = [&](QTableWidgetItem *it, int level) {
+        QColor bg, fg;
+        if (level == 1) { // Отлично (идеальная / отсутствует)
+            bg = isDark ? QColor("#163826") : QColor("#DCFCE7");
+            fg = isDark ? QColor("#86EFAC") : QColor("#14532D");
+        } else if (level == 2) { // Хорошо (несущественная)
+            bg = isDark ? QColor("#253A1B") : QColor("#ECFCCB");
+            fg = isDark ? QColor("#BEF264") : QColor("#365314");
+        } else if (level == 3) { // Средне (нормальная / в допустимых пределах)
+            bg = isDark ? QColor("#3F2E14") : QColor("#FEF3C7");
+            fg = isDark ? QColor("#FDE047") : QColor("#78350F");
+        } else if (level == 4) { // Плохо (не обеспечена / гибрид)
+            bg = isDark ? QColor("#451A1E") : QColor("#FEE2E2");
+            fg = isDark ? QColor("#FCA5A5") : QColor("#7F1D1D");
+        }
+        it->setBackground(bg);
+        it->setForeground(fg);
+    };
+
+    auto recolorTable = [&](QTableWidget *tbl) {
+        if (!tbl) return;
+        tbl->setStyleSheet(QString(
+                               "QTableWidget {"
+                               "  background-color: %1;"
+                               "  color: %2;"
+                               "  gridline-color: %3;"
+                               "  border: 1px solid %3;"
+                               "}"
+                               ).arg(tblBaseBg.name(), tblTextFg.name(), gridCol));
+
+        for (int r = 0; r < tbl->rowCount(); ++r) {
+            for (int c = 0; c < tbl->columnCount(); ++c) {
+                QTableWidgetItem *it = tbl->item(r, c);
+                if (!it) continue;
+                int statusLevel = it->data(Qt::UserRole).toInt();
+                if (statusLevel > 0) {
+                    applyStatusColors(it, statusLevel);
+                } else {
+                    it->setBackground(tblBaseBg);
+                    it->setForeground(tblTextFg);
+                }
+            }
+        }
+    };
+
+    recolorTable(m_resultsTable);
+    recolorTable(m_kartashevTable);
+    if (m_breedsTable) {
+        rebuildBreedsTable();
+    }
+
+    if (m_tabWidget && m_tabWidget->currentIndex() == 2) updateResultsBottomConsole();// чтобы при смене темы плашка в нижней консоли обновляла свой оттенок.)
+    updateBottomConsoleContext();
+    updateTopConsoleForSample(-1);
+
+}
+
+
+void MainWindow::applyCursorStyle(int cursorIdx)
+{
+    m_cursorStyle = cursorIdx;
+    for (int i = 0; i < m_cursorCheckBoxes.size(); ++i) {
+        if (m_cursorCheckBoxes[i]) {
+            QSignalBlocker b(m_cursorCheckBoxes[i]);
+            m_cursorCheckBoxes[i]->setChecked(i == cursorIdx);
+        }
+    }
+    if (!m_view || !m_view->viewport()) return;
+
+    m_view->setCursor(Qt::ArrowCursor);
+    if (m_view->horizontalScrollBar()) m_view->horizontalScrollBar()->setCursor(Qt::ArrowCursor);
+    if (m_view->verticalScrollBar())   m_view->verticalScrollBar()->setCursor(Qt::ArrowCursor);
+
+    if (m_workMode == WorkMode::Pan) {
+        m_view->viewport()->setCursor(Qt::OpenHandCursor);
+        return;
+    }
+    if (m_workMode == WorkMode::CalibrateDpi) {
+        m_view->viewport()->setCursor(Qt::CrossCursor);
+        return;
+    }
+    if (m_cursorOverCompleteSample|| m_cursorOutsideImage) {
+        m_view->viewport()->setCursor(Qt::ArrowCursor);
+        return;
+    }
+
+    const char *resPaths[4] = {
+        ":/Images/17.png",
+        ":/Images/1.cur",
+        ":/Images/2.cur",
+        ":/Images/5.cur"
+    };
+    if (cursorIdx >= 0 && cursorIdx < 4) {
+        QPixmap pm(resPaths[cursorIdx]);
+        if (pm.isNull() && cursorIdx == 0) {
+            pm = QPixmap(":/Images/17.png");
+        }
+        if (!pm.isNull()) {
+            if (m_cursorInverted) {
+                QImage img = pm.toImage().convertToFormat(QImage::Format_ARGB32);
+                img.invertPixels(QImage::InvertRgb);
+                pm = QPixmap::fromImage(img);
+            }
+            m_view->viewport()->setCursor(QCursor(pm, pm.width() / 2, pm.height() / 2));
+            return;
+        }
+    }
+
+    m_view->viewport()->setCursor(Qt::ArrowCursor);
+}
+
+
+
+
+
+
+void MainWindow::setupActions()
+{
+    m_openAct = new QAction(QIcon(":/Images/15.ico"), "Открыть...", this);
+    m_openAct->setShortcut(QKeySequence::Open);
+    connect(m_openAct, &QAction::triggered, this, &MainWindow::openFilesDialog);
+
+    m_saveAct = new QAction(QIcon(":/Images/20.ico"), "Сохранить", this);
+    m_saveAct->setShortcut(QKeySequence::Save);
+    connect(m_saveAct, &QAction::triggered, this, &MainWindow::saveFile);
+
+    m_saveAsAct = new QAction(QIcon(":/Images/21.ico"), "Сохранить как...", this);
+    m_saveAsAct->setShortcut(QKeySequence::SaveAs);
+    connect(m_saveAsAct, &QAction::triggered, this, &MainWindow::saveFileAs);
+
+    m_undoAct = new QAction(QIcon::fromTheme("edit-undo", style()->standardIcon(QStyle::SP_ArrowBack)), "Отменить", this);
+    m_undoAct->setShortcut(QKeySequence::Undo);
+    m_undoAct->setEnabled(false);
+    connect(m_undoAct, &QAction::triggered, this, &MainWindow::undo);
+
+    m_redoAct = new QAction(QIcon::fromTheme("edit-redo", style()->standardIcon(QStyle::SP_ArrowForward)), "Повторить", this);
+    m_redoAct->setShortcuts({ QKeySequence::Redo, QKeySequence(Qt::CTRL | Qt::Key_Y) });
+    m_redoAct->setEnabled(false);
+    connect(m_redoAct, &QAction::triggered, this, &MainWindow::redo);
+
+    m_exitAct = new QAction("Выход", this);
+    m_exitAct->setShortcut(QKeySequence::Quit);
+    connect(m_exitAct, &QAction::triggered, this, &QWidget::close);
+
+
+    // Инструменты
+    m_zoomOutAct = new QAction(QIcon(":/Images/17.ico"), "Уменьшить на 25%", this);
+    m_zoomOutAct->setShortcut(QKeySequence::ZoomOut);
+    connect(m_zoomOutAct, &QAction::triggered, this, &MainWindow::zoomOut);
+
+    m_zoomInAct = new QAction(QIcon(":/Images/16.ico"), "Увеличить на 25%", this);
+    m_zoomInAct->setShortcut(QKeySequence::ZoomIn);
+    connect(m_zoomInAct, &QAction::triggered, this, &MainWindow::zoomIn);
+
+    m_resetZoomAct = new QAction(QIcon(":/Images/19.ico"), "Сбросить масштаб", this);
+    m_resetZoomAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    connect(m_resetZoomAct, &QAction::triggered, this, &MainWindow::resetZoom);
+
+    m_radiusDecAct = new QAction(QIcon(":/Images/12.ico"), "Уменьшить диаметр метки", this);
+    connect(m_radiusDecAct, &QAction::triggered, this, [this]() {
+        m_markerRadius = qMax(2, m_markerRadius - 1);
+        applyMarkerSettings();
+        saveSettings();
+    });
+
+    m_radiusIncAct = new QAction(QIcon(":/Images/11.ico"), "Увеличить диаметр метки", this);
+    connect(m_radiusIncAct, &QAction::triggered, this, [this]() {
+        m_markerRadius = qMin(100, m_markerRadius + 1);
+        applyMarkerSettings();
+        saveSettings();
+    });
+
+    m_fontDecAct = new QAction(QIcon(":/Images/14.png"), "Уменьшить размер цифры метки", this);
+    connect(m_fontDecAct, &QAction::triggered, this, [this]() {
+        m_markerFontSize = qMax(6, m_markerFontSize - 1);
+        applyMarkerSettings();
+        saveSettings();
+    });
+
+    m_fontIncAct = new QAction(QIcon(":/Images/13.png"), "Увеличить размер цифры метки", this);
+    connect(m_fontIncAct, &QAction::triggered, this, [this]() {
+        m_markerFontSize = qMin(72, m_markerFontSize + 1);
+        applyMarkerSettings();
+        saveSettings();
+    });
+
+    m_badgeSettingsAct = new QAction(QIcon(":/Images/10.ico"), "Настройки...", this);
+    connect(m_badgeSettingsAct, &QAction::triggered, this, &MainWindow::openSettingsDialog);
+
+    m_calibrateDpiAct = new QAction("Определить DPI...", this);
+    connect(m_calibrateDpiAct, &QAction::triggered, this, &MainWindow::promptMissingDpiDialog);
+
+    // Режим
+    m_showTemplateAct = new QAction(QIcon(":/Images/10.png"), "Показать образец расстановки меток", this);
+    connect(m_showTemplateAct, &QAction::triggered, this, [this]() {
+        QDialog dlg(this);
+        dlg.setWindowTitle("Образец расстановки меток");
+        auto *lay = new QVBoxLayout(&dlg);
+        auto *lbl = new QLabel(&dlg);
+        QPixmap pm(":/Images/4.jpg");
+        if (pm.isNull()) pm = QPixmap(":/Images/5.jpg");
+        if (!pm.isNull()) {
+            lbl->setPixmap(pm.scaled(780, 560, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        } else {
+            lbl->setText("Эталонная схема узлов P1..P8 и хоботка P9–P10");
+        }
+        lay->addWidget(lbl);
+        dlg.exec();
+    });
+
+    m_showBreedsAct = new QAction(QIcon(":/Images/16.png"), "Показать таблицу эталонов пород", this);
+    connect(m_showBreedsAct, &QAction::triggered, this, [this]() {
+        if (m_tabWidget) {
+            m_tabWidget->setTabVisible(1, true);
+            m_tabWidget->setCurrentIndex(1);
+        }
+    });
+
+    m_clearMarkersAct = new QAction(QIcon(":/Images/11.png"), "Удалить все метки на открытом файле", this);
+    m_clearMarkersAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Delete));
+    connect(m_clearMarkersAct, &QAction::triggered, this, [this]() {
+        if (m_markers.isEmpty() && m_samples.isEmpty()) return;
+
+        auto ans = QMessageBox::question(
+            this,
+            "Подтверждение удаления",
+            "Вы действительно хотите удалить все метки на открытом файле?",
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No
+        );
+        if (ans == QMessageBox::Yes) {
+            clearMarkers();
+        }
+    });
+
+
+    m_calcIndicesAct = new QAction(QIcon(":/Images/48.ico"), "Начать анализ", this);
+    m_calcIndicesAct->setShortcut(QKeySequence(Qt::Key_F5));
+    connect(m_calcIndicesAct, &QAction::triggered, this, &MainWindow::calculateMorphometrics);
+
+    auto *modeGroup = new QActionGroup(this);
+    modeGroup->setExclusive(true);
+
+    m_modeMarkAct = new QAction("Ручная разметка", this);
+    m_modeMarkAct->setCheckable(true);
+    m_modeMarkAct->setChecked(true);
+    m_modeMarkAct->setShortcut(QKeySequence(Qt::Key_1));
+    modeGroup->addAction(m_modeMarkAct);
+    connect(m_modeMarkAct, &QAction::triggered, this, [this]() {
+        m_autoModeSuppressed = false;
+        setWorkMode(WorkMode::Mark);
+    });
+
+    m_modePanAct = new QAction("Перемещение холста (рука)", this);
+    m_modePanAct->setCheckable(true);
+    m_modePanAct->setShortcut(QKeySequence(Qt::Key_2));
+    modeGroup->addAction(m_modePanAct);
+    connect(m_modePanAct, &QAction::triggered, this, [this]() {
+        setWorkMode(WorkMode::Pan);
+    });
+
+    m_modeAutoAct = new QAction("Авто по 2 точкам (P1, P2)", this);
+    m_modeAutoAct->setCheckable(true);
+    m_modeAutoAct->setShortcut(QKeySequence(Qt::Key_3));
+    modeGroup->addAction(m_modeAutoAct);
+    connect(m_modeAutoAct, &QAction::triggered, this, [this]() {
+        setWorkMode(WorkMode::AutoTwoPts);
+    });
+
+    // Вид -> Тема
+    auto *themeGroup = new QActionGroup(this);
+    themeGroup->setExclusive(true);
+
+    m_themeLightAct = new QAction("Светлая", this);
+    m_themeLightAct->setCheckable(true);
+    themeGroup->addAction(m_themeLightAct);
+    connect(m_themeLightAct, &QAction::triggered, this, [this]() { applyTheme(AppTheme::Light); });
+
+    m_themeDarkAct = new QAction("Тёмная", this);
+    m_themeDarkAct->setCheckable(true);
+    m_themeDarkAct->setChecked(true);
+    themeGroup->addAction(m_themeDarkAct);
+    connect(m_themeDarkAct, &QAction::triggered, this, [this]() { applyTheme(AppTheme::Dark); });
+
+    m_themeSystemAct = new QAction("Системная", this);
+    m_themeSystemAct->setCheckable(true);
+    themeGroup->addAction(m_themeSystemAct);
+    connect(m_themeSystemAct, &QAction::triggered, this, [this]() { applyTheme(AppTheme::System); });
+
+    // Вид -> Вид курсора
+
+
+    m_disableAutoHoverAct = new QAction("Отключить переключение при выходе за пределы образца", this);
+    m_disableAutoHoverAct->setCheckable(true);
+    m_toggleGroupListAct = new QAction("Панель списка образцов", this);
+    m_toggleGroupListAct->setCheckable(true);
+    m_toggleGroupListAct->setChecked(true);
+    connect(m_toggleGroupListAct, &QAction::toggled, this, [this](bool visible) {
+        if (m_groupList) {
+            bool hasContent = (m_pixmapItem != nullptr) || (m_groupList->count() > 0);
+            m_groupList->setVisible(visible && hasContent);
+        }
+    });
+
+
+
+
+    m_toggleToolBarAct = new QAction("Панель инструментов", this);
+    m_toggleToolBarAct->setCheckable(true);
+    m_toggleToolBarAct->setChecked(true);
+
+    m_aboutAct = new QAction("О программе", this);
+    connect(m_aboutAct, &QAction::triggered, this, &MainWindow::showAboutDialog);
+}
+void MainWindow::setupMenuBar()
+{
+    QMenu *fileMenu = menuBar()->addMenu("Файл");
+    fileMenu->addAction(m_openAct);
+    fileMenu->addSeparator();
+    fileMenu->addAction(m_saveAct);
+    fileMenu->addAction(m_saveAsAct);
+    fileMenu->addSeparator();
+    fileMenu->addAction(m_exitAct);
+
+
+    QMenu *editMenu = menuBar()->addMenu("Правка");
+    editMenu->addAction(m_undoAct);
+    editMenu->addAction(m_redoAct);
+
+    QMenu *toolsMenu = menuBar()->addMenu("Инструменты");
+    m_zoomMenu = toolsMenu->addMenu("Масштаб");
+
+    m_zoomMenu->addAction(m_zoomOutAct);
+    m_zoomMenu->addAction(m_zoomInAct);
+    m_zoomMenu->addAction(m_resetZoomAct);
+
+    m_radiusMenu = toolsMenu->addMenu("Размер метки");
+    m_radiusMenu->addAction(m_radiusDecAct);
+    m_radiusMenu->addAction(m_radiusIncAct);
+
+    m_fontMenu = toolsMenu->addMenu("Размер цифры метки");
+    m_fontMenu->addAction(m_fontDecAct);
+    m_fontMenu->addAction(m_fontIncAct);
+
+    toolsMenu->addSeparator();
+    toolsMenu->addAction(m_badgeSettingsAct);
+    toolsMenu->addAction(m_calibrateDpiAct);
+
+    QMenu *modeMenu = menuBar()->addMenu("Режим");
+    modeMenu->addAction(m_modeMarkAct);
+    modeMenu->addAction(m_modePanAct);
+    modeMenu->addAction(m_modeAutoAct);
+    modeMenu->addSeparator();
+    modeMenu->addAction(m_showTemplateAct);
+    modeMenu->addAction(m_showBreedsAct);
+    modeMenu->addAction(m_clearMarkersAct);
+    modeMenu->addAction(m_calcIndicesAct);
+
+    QMenu *viewMenu = menuBar()->addMenu("Вид");
+    QMenu *themeMenu = viewMenu->addMenu("Тема");
+    themeMenu->addAction(m_themeLightAct);
+    themeMenu->addAction(m_themeDarkAct);
+    themeMenu->addAction(m_themeSystemAct);
+
+    m_cursorMenu = viewMenu->addMenu("Вид курсора");
+    m_cursorCheckBoxes.clear();
+
+    auto addCursorMenuItem = [&](int idx, const QString &title, const QString &iconPath) {
+        auto *wAct = new QWidgetAction(m_cursorMenu);
+        auto *rowWidget = new QWidget(m_cursorMenu);
+        auto *rowLayout = new QHBoxLayout(rowWidget);
+        rowLayout->setContentsMargins(10, 4, 14, 4);
+        rowLayout->setSpacing(10);
+
+        auto *chk = new QCheckBox(title, rowWidget);
+        chk->setChecked(m_cursorStyle == idx);
+        m_cursorCheckBoxes.append(chk);
+
+        auto *iconLbl = new QLabel(rowWidget);
+        iconLbl->setFixedSize(20, 20);
+        iconLbl->setAlignment(Qt::AlignCenter);
+        if (!iconPath.isEmpty()) {
+            QPixmap pm(iconPath);
+            if (!pm.isNull()) {
+                iconLbl->setPixmap(pm.scaled(18, 18, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            }
+        }
+
+        rowLayout->addWidget(chk, 1);
+        rowLayout->addWidget(iconLbl, 0);
+        wAct->setDefaultWidget(rowWidget);
+
+        connect(chk, &QCheckBox::clicked, this, [this, idx]() {
+            applyCursorStyle(idx);
+            if (m_cursorMenu) m_cursorMenu->close();
+        });
+
+        m_cursorMenu->addAction(wAct);
+    };
+
+    addCursorMenuItem(0, "Прицел 1", ":/Images/17.png");
+    addCursorMenuItem(1, "Прицел 2", ":/Images/1.cur.png");
+    addCursorMenuItem(2, "Прицел 3", ":/Images/2.cur.png");
+    addCursorMenuItem(3, "Прицел 4", ":/Images/5.cur.png");
+    addCursorMenuItem(4, "Системный", "");
+
+    viewMenu->addSeparator();
+    viewMenu->addAction(m_disableAutoHoverAct);
+    viewMenu->addAction(m_toggleGroupListAct);
+    viewMenu->addAction(m_toggleToolBarAct);
+
+
+    QMenu *helpMenu = menuBar()->addMenu("Справка");
+    helpMenu->addAction(m_aboutAct);
+}
+
+void MainWindow::setupToolBar()
+{
+    m_toolBar = addToolBar("Панель инструментов");
+    m_toolBar->setMovable(false);
+    m_toolBar->setIconSize(QSize(24, 24));
+    connect(m_toggleToolBarAct, &QAction::toggled, this, [this](bool visible) {
+        if (m_toolBar) {
+            bool onResults = (m_tabWidget && m_tabWidget->currentIndex() == 2);
+            m_toolBar->setVisible(visible && !onResults);
+        }
+    });
+
+
+    // 1. Открыть
+    m_toolBar->addAction(m_openAct);
+    m_toolBar->addSeparator();
+
+    // 2. Сохранить, Сохранить как
+    m_toolBar->addAction(m_saveAct);
+    m_toolBar->addAction(m_saveAsAct);
+    m_toolBar->addSeparator();
+
+    // 2.1. Отменить, Повторить
+    m_toolBar->addAction(m_undoAct);
+    m_toolBar->addAction(m_redoAct);
+    m_toolBar->addSeparator();
+
+
+    // 3. Масштаб -, окно масштаба, Масштаб +, Сброс масштаба
+    m_toolBar->addAction(m_zoomOutAct);
+    m_zoomCombo = new QComboBox(this);
+    m_zoomCombo->setEditable(true);
+    m_zoomCombo->setFixedWidth(72);
+    m_zoomCombo->addItems({"25%", "50%", "75%", "100%", "150%", "200%", "400%", "По окну"});
+    m_zoomCombo->setCurrentText("100%");
+    connect(m_zoomCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onZoomComboChanged);
+    m_toolBar->addWidget(m_zoomCombo);
+    m_toolBar->addAction(m_zoomInAct);
+    m_toolBar->addAction(m_resetZoomAct);
+    m_toolBar->addSeparator();
+
+    // 4. Размер метки -, Размер метки +
+    m_toolBar->addAction(m_radiusDecAct);
+    m_toolBar->addAction(m_radiusIncAct);
+    m_toolBar->addSeparator();
+
+    m_toolBar->addAction(m_fontDecAct);
+    m_toolBar->addAction(m_fontIncAct);
+    m_toolBar->addSeparator();
+
+    // 5. Бокс выбора количества меток, Показать образец, Таблица эталонов, Удалить все метки
+    m_schemeCombo = new QComboBox(this);
+    m_schemeCombo->setToolTip("Выбор количества меток (схемы разметки)");
+    m_schemeCombo->addItem("3 метки без хоботка", 3);
+    m_schemeCombo->addItem("3 метки с хоботком", 5);
+    m_schemeCombo->addItem("7 меток без хоботка", 7);
+    m_schemeCombo->addItem("7 меток с хоботком", 9);
+    m_schemeCombo->addItem("8 меток без хоботка", 8);
+    m_schemeCombo->addItem("8 меток с хоботком", 10);
+    m_schemeCombo->setCurrentIndex(4);
+    connect(m_schemeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSchemeChanged);
+    m_toolBar->addWidget(m_schemeCombo);
+
+    m_toolBar->addAction(m_showTemplateAct);
+    m_toolBar->addAction(m_showBreedsAct);
+    m_toolBar->addAction(m_clearMarkersAct);
+
+    // Замените блок spacer в setupToolBar() на фиксированный пробел:
+    auto *spacer = new QWidget(this);
+    spacer->setFixedWidth(24);
+    m_toolBar->addWidget(spacer);
+
+    m_toolBar->addAction(m_calcIndicesAct);
+
+
+}
+
+void MainWindow::onZoomComboChanged(int index)
+{
+    if (!m_pixmapItem || !m_zoomCombo || !m_view) return;
+    const QString text = m_zoomCombo->itemText(index);
+    if (text == "По окну") {
+        resetZoom();
+        return;
+    }
+    bool ok = false;
+    double pct = text.trimmed().remove('%').toDouble(&ok);
+    if (ok && pct > 0.0 && pct <= 1500.0) {
+        QRectF imgRect = m_pixmapItem->boundingRect();
+        QSizeF vpSize = m_view->viewport()->size();
+        double minScale = 0.05;
+        if (!imgRect.isEmpty() && !vpSize.isEmpty()) {
+            double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
+            minScale = qMin(fitScale, 1.0);
+        }
+
+        double targetScale = qBound(minScale, pct / 100.0, 15.0);
+        m_fitToWindow = (qAbs(targetScale - minScale) < 1e-4);
+        m_scale = targetScale;
+        applyTransform();
+        updateZoomActions();
+    }
+}
+
+void MainWindow::syncZoomComboText()
+{
+    if (!m_zoomCombo) return;
+    QSignalBlocker b(m_zoomCombo);
+    m_zoomCombo->setCurrentText(QString("%1%").arg(qRound(m_scale * 100.0)));
+}
+void MainWindow::updateGroupList()
+{
+    if (m_batchMode == BatchMode::Merge) {
+        int currentScheme = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+        bool isThreePointScheme = (currentScheme == 0 || currentScheme == 1);
+        if (m_modeAutoAct) {
+            m_modeAutoAct->setEnabled(!isThreePointScheme && m_pixmapItem != nullptr);
+        }
+        if (isThreePointScheme && m_workMode == WorkMode::AutoTwoPts) {
+            setWorkMode(WorkMode::Mark);
+        }
+
+        recalculateMergedRanges();
+        int totalItems = totalMergedSamplesCount();
+        m_groupList->clear();
+        for (int g = 0; g < totalItems; ++g) {
+            auto *item = new QListWidgetItem(QString::number(g + 1));
+            item->setTextAlignment(Qt::AlignCenter);
+            item->setSizeHint(QSize(44, 20));
+            int pgIdx = findMergedPageForGlobalSample(g);
+            if (pgIdx >= 0 && !m_mergedPages[pgIdx].hasImage) {
+                item->setFlags(Qt::NoItemFlags);
+            }
+            m_groupList->addItem(item);
+        }
+        bool showList = (m_toggleGroupListAct && m_toggleGroupListAct->isChecked()) && (totalItems > 0 || m_pixmapItem != nullptr);
+        m_groupList->setVisible(showList);
+
+        if (m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size() && !m_samples.isEmpty()) {
+            int activeRow = m_mergedPages[m_currentMergedPageIdx].startSampleIndex + m_samples.size() - 1;
+            if (activeRow >= 0 && activeRow < m_groupList->count()) {
+                m_groupList->setCurrentRow(activeRow);
+            }
+        }
+        updateSampleBadges();
+        updateZoomActions();
+        runBackgroundAnalysis();
+        updateGroupListHighlights();
+        return;
+    }
+
+    if (!m_pixmapItem && !m_tpsPoints.isEmpty()) {
+        updateZoomActions();
+        return;
+    }
+    int currentScheme = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    bool isThreePointScheme = (currentScheme == 0 || currentScheme == 1);
+    if (m_modeAutoAct) {
+        m_modeAutoAct->setEnabled(!isThreePointScheme && m_pixmapItem != nullptr);
+    }
+    if (isThreePointScheme && m_workMode == WorkMode::AutoTwoPts) {
+        setWorkMode(WorkMode::Mark);
+    }
+    int expectedItems = m_samples.size();
+    while (m_groupList->count() < expectedItems) {
+        int nextItemNumber = m_groupList->count() + 1;
+        auto *item = new QListWidgetItem(QString::number(nextItemNumber));
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setSizeHint(QSize(44, 20));
+        m_groupList->addItem(item);
+        m_groupList->setCurrentRow(m_groupList->count() - 1);
+    }
+    while (m_groupList->count() > expectedItems) {
+        delete m_groupList->takeItem(m_groupList->count() - 1);
+    }
+    updateSampleBadges();
+    updateZoomActions();
+    runBackgroundAnalysis();
+    updateGroupListHighlights();
+}
+
+void MainWindow::setTopConsoleText(const QString &text)
+{
+    setTopConsoleSections(text, "", "");
+}
+
+void MainWindow::setTopConsoleSections(const QString &left, const QString &center, const QString &right)
+{
+    if (!m_topConsoleLabel) return;
+
+    if (left.isEmpty() && center.isEmpty() && right.isEmpty()) {
+        m_topConsoleLabel->clear();
+        return;
+    }
+
+    auto formatCell = [](const QString &raw) -> QString {
+        QString res = raw;
+        return res.replace("\n", "<br>");
+    };
+
+    auto plainLen = [](const QString &raw) -> int {
+        if (raw.isEmpty()) return 0;
+        QString plain = raw;
+        plain.remove(QRegularExpression("<[^>]*>"));
+        plain.replace("&nbsp;", " ");
+        int m = 0;
+        for (const QString &line : plain.split('\n')) {
+            m = qMax(m, line.length());
+        }
+        return m;
+    };
+
+    int lenL = plainLen(left);
+    int lenC = plainLen(center);
+    int lenR = plainLen(right);
+
+    int wL = 0, wC = 0, wR = 0;
+    int total = lenL + lenC + lenR;
+    if (total > 0) {
+        wL = lenL > 0 ? qMax(10, qRound(100.0 * lenL / total)) : 0;
+        wC = lenC > 0 ? qMax(10, qRound(100.0 * lenC / total)) : 0;
+        wR = lenR > 0 ? qMax(10, qRound(100.0 * lenR / total)) : 0;
+
+        int sumW = wL + wC + wR;
+        if (sumW != 100) {
+            if (wL >= wC && wL >= wR && wL > 0) wL += (100 - sumW);
+            else if (wC >= wL && wC >= wR && wC > 0) wC += (100 - sumW);
+            else if (wR > 0) wR += (100 - sumW);
+        }
+    }
+
+    QString cells;
+    if (wL > 0) {
+        cells += QString("<td width='%1%' align='left' valign='middle' style='padding-right: 12px;'>%2</td>")
+                .arg(wL).arg(formatCell(left));
+    }
+    if (wC > 0) {
+        cells += QString("<td width='%1%' align='center' valign='middle' style='padding: 0 12px;'>%2</td>")
+                .arg(wC).arg(formatCell(center));
+    }
+    if (wR > 0) {
+        cells += QString("<td width='%1%' align='right' valign='middle' style='padding-left: 12px;'>%2</td>")
+                .arg(wR).arg(formatCell(right));
+    }
+
+    const QString html = QString(
+                "<table width='100%' border='0' cellspacing='0' cellpadding='0'>"
+                "<tr>%1</tr>"
+                "</table>"
+                ).arg(cells);
+
+    m_topConsoleLabel->setText(html);
+}
+void MainWindow::updateTopConsoleIdleStatus()
+{
+    if (!m_pixmapItem || m_currentImagePath.isEmpty()) {
+        setTopConsoleText("");
+        return;
+    }
+
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg =  isDark ? "#52525B" : "#DCE0E7";//цвет плашки
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+
+    auto badge = [&](const QString &text) -> QString {
+        return QString("<span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, text.toHtmlEscaped());
+    };
+
+    const QString schemeText = m_schemeCombo ? m_schemeCombo->currentText() : QString();
+    const QString fileName = QFileInfo(m_currentImagePath).fileName();
+
+    const QString leftHtml = QString("Режим: %1").arg(badge(schemeText));
+    const QString centerHtml = QString("Открыт файл: %1").arg(badge(fileName));
+    const QString rightHtml = "Нет установленных меток";
+
+    setTopConsoleSections(leftHtml, centerHtml, rightHtml);
+}
+void MainWindow::updateResultsBottomConsole()
+{
+    updateBottomConsoleContext();
+}
+
+
+void MainWindow::captureResultsLayoutState()
+{
+    if (m_resultsSplitter && m_resultsSplitter->width() > 100) {
+        if (m_fullscreenResultsTable == 0) {
+            m_persistedSplitterState = m_resultsSplitter->saveState();
+        } else if (!m_savedSplitterState.isEmpty()) {
+            m_persistedSplitterState = m_savedSplitterState;
+        }
+    }
+
+    if (m_resultsTable && m_resultsTable->columnCount() > 0 && m_resultsTable->rowCount() >= 7) {
+        int cols = m_resultsTable->columnCount();
+        QVector<int> widths(cols);
+        if (m_fullscreenResultsTable == 1 && m_savedLeftColWidths.size() == cols) {
+            widths = m_savedLeftColWidths;
+        } else {
+            for (int c = 0; c < cols; ++c) {
+                widths[c] = m_resultsTable->columnWidth(c);
+            }
+        }
+        m_persistedLeftColWidths[cols] = widths;
+
+        m_persistedLeftHeaderH = m_resultsTable->rowHeight(0);
+        int totalR = m_resultsTable->rowCount();
+        m_persistedLeftFooterH.resize(6);
+        for (int i = 0; i < 6; ++i) {
+            m_persistedLeftFooterH[i] = m_resultsTable->rowHeight(totalR - 6 + i);
+        }
+    }
+
+    if (m_kartashevTable && m_kartashevTable->columnCount() == 3 && m_kartashevTable->rowCount() == 11) {
+        if (m_fullscreenResultsTable == 2 && m_savedRightColWidths.size() == 3) {
+            m_persistedRightColWidths = m_savedRightColWidths;
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                m_persistedRightColWidths[c] = m_kartashevTable->columnWidth(c);
+            }
+        }
+        for (int r = 0; r < 11; ++r) {
+            m_persistedRightRowHeights[r] = m_kartashevTable->rowHeight(r);
+        }
+    }
+}
+
+void MainWindow::toggleResultsTableFullscreen(int tableIndex)
+{
+    if (!m_resultsSplitter || !m_leftResWidget || !m_rightResWidget) return;
+
+    auto fitTableColumnsToWidth = [](QTableWidget *tbl, const QVector<int> &baseWidths) {
+        if (!tbl || tbl->columnCount() == 0 || baseWidths.size() != tbl->columnCount()) return;
+        int targetW = tbl->viewport()->width();
+        if (targetW <= 50) return;
+
+        int sumBase = 0;
+        for (int w : baseWidths) sumBase += w;
+        if (sumBase <= 0) return;
+
+        int usedW = 0;
+        for (int c = 0; c < tbl->columnCount(); ++c) {
+            if (c == tbl->columnCount() - 1) {
+                tbl->setColumnWidth(c, qMax(40, targetW - usedW));
+            } else {
+                int newW = qMax(40, qRound(static_cast<double>(baseWidths[c]) * targetW / sumBase));
+                tbl->setColumnWidth(c, newW);
+                usedW += newW;
+            }
+        }
+    };
+
+    if (m_fullscreenResultsTable == 0) {
+        m_savedSplitterState = m_resultsSplitter->saveState();
+        m_fullscreenResultsTable = tableIndex;
+
+        // Сохраняем текущие ширины столбцов обеих таблиц
+        m_savedLeftColWidths.clear();
+        if (m_resultsTable) {
+            for (int c = 0; c < m_resultsTable->columnCount(); ++c) {
+                m_savedLeftColWidths.append(m_resultsTable->columnWidth(c));
+            }
+        }
+        m_savedRightColWidths.clear();
+        if (m_kartashevTable) {
+            for (int c = 0; c < m_kartashevTable->columnCount(); ++c) {
+                m_savedRightColWidths.append(m_kartashevTable->columnWidth(c));
+            }
+        }
+
+        if (tableIndex == 1) {
+            m_rightResWidget->setVisible(false);
+            m_leftResWidget->setVisible(true);
+            QTimer::singleShot(0, this, [this]() {
+                fitResultsTablesToSplitter();
+            });
+        }
+        else if (tableIndex == 2) {
+            m_leftResWidget->setVisible(false);
+            m_rightResWidget->setVisible(true);
+            if (m_kartashevGauge) m_kartashevGauge->setVisible(true);
+            QTimer::singleShot(0, this, [this, fitTableColumnsToWidth]() {
+                fitTableColumnsToWidth(m_kartashevTable, m_savedRightColWidths);
+            });
+        }
+    } else {
+        int prevMode = m_fullscreenResultsTable;
+        m_fullscreenResultsTable = 0;
+        m_leftResWidget->setVisible(true);
+        m_rightResWidget->setVisible(true);
+        if (m_kartashevGauge) m_kartashevGauge->setVisible(true);
+
+        if (!m_savedSplitterState.isEmpty()) {
+            m_resultsSplitter->restoreState(m_savedSplitterState);
+        }
+
+        // Восстанавливаем исходные ширины столбцов
+        if (prevMode == 1 && m_resultsTable && m_savedLeftColWidths.size() == m_resultsTable->columnCount()) {
+            for (int c = 0; c < m_resultsTable->columnCount(); ++c) {
+                m_resultsTable->setColumnWidth(c, m_savedLeftColWidths[c]);
+            }
+        } else if (prevMode == 2 && m_kartashevTable && m_savedRightColWidths.size() == m_kartashevTable->columnCount()) {
+            for (int c = 0; c < m_kartashevTable->columnCount(); ++c) {
+                m_kartashevTable->setColumnWidth(c, m_savedRightColWidths[c]);
+            }
+        }QTimer::singleShot(0, this, [this]() { fitResultsTablesToSplitter(); });
+    }
+
+    updateResultsBottomConsole();
+}
+void MainWindow::fitResultsTablesToSplitter()
+{
+    // Левая таблица: меняется только последний столбец («Предполагаемая порода»), остальные фиксированы (меняются только руками)
+    if (m_leftResWidget && m_leftResWidget->isVisible() && m_resultsTable && m_resultsTable->columnCount() > 0) {
+        int targetW = m_resultsTable->viewport()->width();
+        int cols = m_resultsTable->columnCount();
+        if (targetW > 40) {
+            int fixedSum = 0;
+            for (int c = 0; c < cols - 1; ++c) {
+                fixedSum += m_resultsTable->columnWidth(c);
+            }
+            int lastColW = qMax(60, targetW - fixedSum);
+            if (m_resultsTable->columnWidth(cols - 1) != lastColW) {
+                m_resultsTable->setColumnWidth(cols - 1, lastColW);
+            }
+        }
+    }
+
+    // Правая таблица: пропорциональный подгон всех столбцов под ширину правой панели
+    if (m_rightResWidget && m_rightResWidget->isVisible() && m_kartashevTable && m_kartashevTable->columnCount() > 0) {
+        int targetW = m_kartashevTable->viewport()->width();
+        int cols = m_kartashevTable->columnCount();
+        if (targetW > 40) {
+            int sumCur = 0;
+            QVector<int> curWidths(cols);
+            for (int c = 0; c < cols; ++c) {
+                curWidths[c] = qMax(16, m_kartashevTable->columnWidth(c));
+                sumCur += curWidths[c];
+            }
+            if (sumCur > 0 && qAbs(sumCur - targetW) > 1) {
+                int usedW = 0;
+                for (int c = 0; c < cols; ++c) {
+                    if (c == cols - 1) {
+                        m_kartashevTable->setColumnWidth(c, qMax(16, targetW - usedW));
+                    } else {
+                        int newW = qMax(16, qRound(static_cast<double>(curWidths[c]) * targetW / sumCur));
+                        m_kartashevTable->setColumnWidth(c, newW);
+                        usedW += newW;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+
+
+void MainWindow::setBottomConsoleText(const QString &text)
+{
+    setBottomConsoleSections(text, "", "");
+}
+
+void MainWindow::updateBottomConsoleFileStatus(const QString &openedFilePath, const QString &linkedImagePath, bool imageLoaded)
+{
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg =  isDark ? "#52525B" : "#DCE0E7";//цвет плашки
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+
+    auto badge = [&](const QString &text) -> QString {
+        return QString("<span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, text.toHtmlEscaped());
+    };
+
+    const QString openedName = QFileInfo(openedFilePath).fileName();
+    const bool isDirectImage = (openedFilePath == linkedImagePath);
+
+    const QString modeHtml = QString("Режим: %1").arg(badge("Обработка отдельного файла"));
+    const QString leftHtml = isDirectImage
+            ? QString("%1.&nbsp; Открыт графический файл: %2").arg(modeHtml, badge(openedName))
+            : QString("%1.&nbsp; Открыт файл: %2").arg(modeHtml, badge(openedName));
+
+    if (!imageLoaded) {
+        setBottomConsoleSections(leftHtml, badge("Графический файл не найден"), "");
+        return;
+    }
+
+    const QString centerHtml = isDirectImage
+            ? ""
+            : QString("Графический файл: %1").arg(badge(QFileInfo(linkedImagePath).fileName()));
+
+    const QString rightHtml = (m_imageDpiX > 0.0)
+            ? QString("Разрешение графического файла (%1×%2 dpi)")
+              .arg(qRound(m_imageDpiX))
+              .arg(qRound(m_imageDpiY))
+            : "Разрешение графического файла (DPI не задан)";
+
+    setBottomConsoleSections(leftHtml, centerHtml, rightHtml);
+}
+
+
+void MainWindow::updateSampleBadges()
+{
+    updateSampleContours();
+    auto clearBadgeList = [&](QVector<SampleBadgeItem *> &list) {
+        for (SampleBadgeItem *b : list) {
+            if (b) {
+                m_scene->removeItem(b);
+                delete b;
+            }
+        }
+        list.clear();
+    };
+    clearBadgeList(m_wingBadges);
+    clearBadgeList(m_probBadges);
+
+    if (!m_pixmapItem || m_samples.isEmpty()) return;
+
+    int wingPts = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    auto wingShapeType = (m_wingBadgeShape == 1) ? SampleBadgeItem::Circle : SampleBadgeItem::Hexagon;
+    auto probShapeType = (m_probBadgeShape == 1) ? SampleBadgeItem::Circle : SampleBadgeItem::Hexagon;
+
+    int sampleOffset = (m_batchMode == BatchMode::Merge && m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
+            ? m_mergedPages[m_currentMergedPageIdx].startSampleIndex
+            : 0;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        SampleGroup &grp = m_samples[s];
+        int sampleIndex = sampleOffset + s + 1;
+
+
+        bool wingComplete = (grp.activeWingCount() == wingPts && grp.wingMarkers.size() == wingPts);
+        bool keepWingBadgeWithProb = (hasProb && grp.activeProbCount() > 0);
+
+        if (wingComplete || keepWingBadgeWithProb) {
+            QPointF baseWingPos;
+            if (wingComplete) {
+                if (wingPts == 3) {
+                    baseWingPos = grp.wingMarkers[2]->pos();
+                } else if (wingPts == 7) {
+                    baseWingPos = (grp.wingMarkers[1]->pos() + grp.wingMarkers[5]->pos()) * 0.5;
+                } else {
+                    baseWingPos = (grp.wingMarkers[1]->pos() + grp.wingMarkers[6]->pos()) * 0.5;
+                }
+                grp.lastWingBadgePos = baseWingPos;
+                grp.hasLastWingPos = true;
+            } else if (grp.hasLastWingPos) {
+                baseWingPos = grp.lastWingBadgePos;
+            } else {
+                MarkerItem *firstProb = (grp.probMarkers.size() > 0 && grp.probMarkers[0]) ? grp.probMarkers[0]
+                                                                                             : ((grp.probMarkers.size() > 1) ? grp.probMarkers[1] : nullptr);
+                baseWingPos = firstProb ? (firstProb->pos() - QPointF(0, 40)) : QPointF(0, 0);
+            }
+
+            QPointF wingBadgePos = baseWingPos + QPointF(m_wingBadgeOffsetX, m_wingBadgeOffsetY);
+            auto *wingBadge = new SampleBadgeItem(sampleIndex, wingShapeType, m_wingBadgeRadius, m_wingBadgeFontSize,
+                                                  m_wingBadgeFillColor, m_wingBadgeBorderColor, m_wingBadgeTextColor);
+            wingBadge->setOpacity(qBound(0.1, m_wingBadgeOpacity / 100.0, 1.0));
+            wingBadge->setPos(wingBadgePos);
+            m_scene->addItem(wingBadge);
+            m_wingBadges.append(wingBadge);
+        } else {
+            m_wingBadges.append(nullptr);
+        }
+
+        if (hasProb && grp.probMarkers.size() == 2 && grp.probMarkers[0] && grp.probMarkers[1]) {
+            QPointF p9 = grp.probMarkers[0]->pos();
+            QPointF p10 = grp.probMarkers[1]->pos();
+            QPointF v910 = p10 - p9;
+            double len910 = std::hypot(v910.x(), v910.y());
+
+            double t = qBound(0.0, m_probPosPercent / 100.0, 1.0);
+            QPointF baseProbPos = p9 + v910 * t;
+
+            if (len910 > 20.0 && !m_cachedGrayImage.isNull()) {
+                int imgW = m_cachedGrayImage.width();
+                int imgH = m_cachedGrayImage.height();
+                QPointF perp(-v910.y() / len910, v910.x() / len910);
+
+                int scanHalf = qBound(12, qRound(len910 * 0.08), 45);
+                double sumW = 0.0;
+                double sumOff = 0.0;
+
+                for (int off = -scanHalf; off <= scanHalf; ++off) {
+                    QPointF pt = baseProbPos + perp * off;
+                    int ix = qRound(pt.x());
+                    int iy = qRound(pt.y());
+                    if (ix >= 0 && ix < imgW && iy >= 0 && iy < imgH) {
+                        int gray = m_cachedGrayImage.constScanLine(iy)[ix];
+                        if (gray < 145) {
+                            double w = 145.0 - gray;
+                            sumW += w;
+                            sumOff += off * w;
+                        }
+                    }
+                }
+                if (sumW > 0.0) {
+                    baseProbPos += perp * (sumOff / sumW);
+                }
+            }
+
+            QPointF probBadgePos = baseProbPos + QPointF(m_probBadgeOffsetX, m_probBadgeOffsetY);
+            auto *probBadge = new SampleBadgeItem(sampleIndex, probShapeType, m_probBadgeRadius, m_probBadgeFontSize,
+                                                  m_probBadgeFillColor, m_probBadgeBorderColor, m_probBadgeTextColor);
+            probBadge->setOpacity(qBound(0.1, m_probBadgeOpacity / 100.0, 1.0));
+            probBadge->setPos(probBadgePos);
+            m_scene->addItem(probBadge);
+            m_probBadges.append(probBadge);
+        }
+    }
+}
+
+void MainWindow::onSchemeChanged(int newSchemeIdx)
+{
+    int oldSchemeIdx = m_prevSchemeIdx;
+    m_prevSchemeIdx = newSchemeIdx;
+
+    if (newSchemeIdx < 0 || newSchemeIdx == oldSchemeIdx) {
+        updateGroupList();
+        return;
+    }
+
+    if (m_markers.isEmpty()) {
+        updateGroupList();
+        if (m_pixmapItem && m_workMode == WorkMode::Mark) {
+            updateTopConsoleIdleStatus();
+        }
+        if (m_pixmapItem && m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+            promptMissingDpiDialog();
+        }
+        return;
+    }
+
+
+    auto getSchemeInfo = [](int idx, int &step, int &wingPts, bool &hasProb) {
+        switch (idx) {
+        case 0: step = 3;  wingPts = 3; hasProb = false; break;
+        case 1: step = 5;  wingPts = 3; hasProb = true;  break;
+        case 2: step = 7;  wingPts = 7; hasProb = false; break;
+        case 3: step = 9;  wingPts = 7; hasProb = true;  break;
+        case 4: step = 8;  wingPts = 8; hasProb = false; break;
+        case 5: step = 10; wingPts = 8; hasProb = true;  break;
+        default: step = 8; wingPts = 8; hasProb = false; break;
+        }
+    };
+
+    int oldStep = 8, oldWing = 8;
+    bool oldProb = false;
+    getSchemeInfo(oldSchemeIdx, oldStep, oldWing, oldProb);
+
+    int newStep = 8, newWing = 8;
+    bool newProb = false;
+    getSchemeInfo(newSchemeIdx, newStep, newWing, newProb);
+
+    if (oldWing == 3 && newWing > 3) {
+        QMessageBox::information(
+                    this,
+                    "Смена схемы меток",
+                    "Автоматический переход со схемы на 3 метки к схемам на 7 или 8 меток недоступен.\n\n"
+                    "Очистите текущие метки (Ctrl+Del) и выполните разметку в ручном режиме (1) "
+                    "или авторасстановкой по 2 опорным точкам (3)."
+                    );
+        QSignalBlocker blocker(m_schemeCombo);
+        m_schemeCombo->setCurrentIndex(oldSchemeIdx);
+        m_prevSchemeIdx = oldSchemeIdx;
+        return;
+    }
+
+    UndoSnapshot beforeSchemeSnap;
+    beforeSchemeSnap.schemeIndex = oldSchemeIdx;
+    beforeSchemeSnap.samples.reserve(m_samples.size());
+    for (const SampleGroup &grp : m_samples) {
+        UndoSampleState st;
+        st.lastWingBadgePos = grp.lastWingBadgePos;
+        st.hasLastWingPos = grp.hasLastWingPos;
+        st.wingPts.resize(grp.wingMarkers.size());
+        st.hasWingPt.resize(grp.wingMarkers.size(), false);
+        for (int i = 0; i < grp.wingMarkers.size(); ++i) {
+            if (grp.wingMarkers[i]) {
+                st.wingPts[i] = grp.wingMarkers[i]->pos();
+                st.hasWingPt[i] = true;
+            }
+        }
+        st.probPts.resize(grp.probMarkers.size());
+        st.hasProbPt.resize(grp.probMarkers.size(), false);
+        for (int j = 0; j < grp.probMarkers.size(); ++j) {
+            if (grp.probMarkers[j]) {
+                st.probPts[j] = grp.probMarkers[j]->pos();
+                st.hasProbPt[j] = true;
+            }
+        }
+        beforeSchemeSnap.samples.append(st);
+    }
+
+    const double uRef[8] = { 0.0000, 1.0000, 0.4155, 0.3400, 0.4165, 0.5615, 0.6475, 0.4850 };
+    const double vRef[8] = { 0.0000, 0.0000, 0.0725, 0.0850, 0.2585, 0.3285, 0.3125, 0.5450 };
+
+    QVector<QPointF> allOldPoints;
+    allOldPoints.reserve(m_markers.size());
+    for (MarkerItem *m : m_markers) {
+        allOldPoints.append(m->pos());
+    }
+
+    int fullGroups = allOldPoints.size() / oldStep;
+    QVector<QPointF> rebuiltPoints;
+    rebuiltPoints.reserve(fullGroups * newStep);
+
+
+    for (int g = 0; g < fullGroups; ++g) {//////////////////////////
+        int base = g * oldStep;
+        QPointF slot[10];
+        bool hasSlot[10] = { false };
+
+        if (oldWing == 3) {
+            slot[4] = allOldPoints[base + 0]; hasSlot[4] = true;
+            slot[5] = allOldPoints[base + 1]; hasSlot[5] = true;
+            slot[6] = allOldPoints[base + 2]; hasSlot[6] = true;
+        } else if (oldWing == 7) {
+            slot[0] = allOldPoints[base + 0]; hasSlot[0] = true;
+            slot[1] = allOldPoints[base + 1]; hasSlot[1] = true;
+            slot[2] = allOldPoints[base + 2]; hasSlot[2] = true;
+            slot[4] = allOldPoints[base + 3]; hasSlot[4] = true;
+            slot[5] = allOldPoints[base + 4]; hasSlot[5] = true;
+            slot[6] = allOldPoints[base + 5]; hasSlot[6] = true;
+            slot[7] = allOldPoints[base + 6]; hasSlot[7] = true;
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                slot[k] = allOldPoints[base + k];
+                hasSlot[k] = true;
+            }
+        }
+        if (oldProb) {
+            slot[8] = allOldPoints[base + oldWing + 0]; hasSlot[8] = true;
+            slot[9] = allOldPoints[base + oldWing + 1]; hasSlot[9] = true;
+        }
+
+        if (newWing == 8 && !hasSlot[3] && hasSlot[0] && hasSlot[2]) {
+            QPointF v13 = slot[2] - slot[0];
+            double len13 = std::hypot(v13.x(), v13.y());
+            QPointF dir13 = (len13 > 1e-6) ? (v13 / len13) : QPointF(1.0, 0.0);
+            QPointF norm13(-dir13.y(), dir13.x());
+            QPointF estP4 = slot[0] + v13 * 0.44 + norm13 * (len13 * 0.085);
+            if (!m_cachedGrayImage.isNull() && len13 > 15.0) {
+                int rSearch = qBound(4, qRound(len13 * 0.045), 24);
+                int cx = qRound(estP4.x());
+                int cy = qRound(estP4.y());
+                double bestVal = -1.0;
+                QPointF bestPt = estP4;
+                for (int dy = -rSearch; dy <= rSearch; ++dy) {
+                    int y = cy + dy;
+                    if (y < 0 || y >= m_cachedGrayImage.height()) continue;
+                    const uchar *line = m_cachedGrayImage.constScanLine(y);
+                    for (int dx = -rSearch; dx <= rSearch; ++dx) {
+                        int x = cx + dx;
+                        if (x < 0 || x >= m_cachedGrayImage.width()) continue;
+                        double distSq = dx * dx + dy * dy;
+                        if (distSq > rSearch * rSearch) continue;
+                        double darkness = 255.0 - line[x];
+                        double prox = std::exp(-distSq / (2.0 * rSearch * rSearch * 0.45));
+                        double score = darkness * prox;
+                        if (score > bestVal) {
+                            bestVal = score;
+                            bestPt = QPointF(x, y);
+                        }
+                    }
+                }
+                estP4 = bestPt;
+            }
+            slot[3] = estP4;
+            hasSlot[3] = true;
+        }
+        if (newProb && (!hasSlot[8] || !hasSlot[9])) {
+            QPointF estP1 = slot[0];
+            QPointF estP2 = slot[1];
+            if (!hasSlot[0] && hasSlot[4] && hasSlot[5]) {
+                QPointF v56 = slot[5] - slot[4];
+                double len56 = std::hypot(v56.x(), v56.y());
+                double refDist56 = std::hypot(uRef[5] - uRef[4], vRef[5] - vRef[4]);
+                double estLen12 = (refDist56 > 1e-6) ? (len56 / refDist56) : 300.0;
+                double rot = std::atan2(v56.y(), v56.x()) - std::atan2(vRef[5] - vRef[4], uRef[5] - uRef[4]);
+                QPointF ex(std::cos(rot), std::sin(rot));
+                QPointF ey(-ex.y(), ex.x());
+                estP1 = slot[4] - ex * (estLen12 * uRef[4]) - ey * (estLen12 * vRef[4]);
+                estP2 = estP1 + ex * estLen12;
+            }
+            QPointF rawVec12 = estP2 - estP1;
+            double rawLen12 = std::hypot(rawVec12.x(), rawVec12.y());
+            QPointF ey = (rawLen12 > 1e-6) ? QPointF(-rawVec12.y() / rawLen12, rawVec12.x() / rawLen12) : QPointF(0.0, 1.0);
+            QPointF probStart = estP1 + ey * (rawLen12 * 1.15);
+            QPointF probEnd   = estP2 + ey * (rawLen12 * 1.15);
+            if (m_pixmapItem && rawLen12 >= 15.0) {
+                double angleDeg = qRadiansToDegrees(std::atan2(rawVec12.y(), rawVec12.x()));
+                double padLeft = rawLen12 * 0.90;
+                double padRight = rawLen12 * 0.45;
+                double padTop = rawLen12 * 0.25;
+                double padBottom = rawLen12 * 1.85;
+                int w = qRound(padLeft + rawLen12 + padRight);
+                int h = qRound(padTop + padBottom);
+                QTransform localToScene;
+                localToScene.translate(estP1.x(), estP1.y());
+                localToScene.rotate(angleDeg);
+                localToScene.translate(-padLeft, -padTop);
+                bool inv = false;
+                QTransform sceneToLocal = localToScene.inverted(&inv);
+                int foundPx = 0;
+                if (inv) {
+                    findProboscisTips(localToScene, sceneToLocal, w, h, padTop, rawLen12, probStart, probEnd, foundPx);
+                }
+            }
+            slot[8] = probStart; hasSlot[8] = true;
+            slot[9] = probEnd;   hasSlot[9] = true;
+        }
+        if (newWing == 3) {
+            rebuiltPoints << slot[4] << slot[5] << slot[6];
+        } else if (newWing == 7) {
+            rebuiltPoints << slot[0] << slot[1] << slot[2]
+                             << slot[4] << slot[5] << slot[6] << slot[7];
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                rebuiltPoints << slot[k];
+            }
+        }
+        if (newProb) {
+            rebuiltPoints << slot[8] << slot[9];
+        }
+    }
+
+    while (m_markers.size() > rebuiltPoints.size()) {
+        MarkerItem *last = m_markers.takeLast();
+        m_scene->removeItem(last);
+        delete last;
+    }
+    for (int i = 0; i < m_markers.size(); ++i) {
+        m_markers[i]->setPos(rebuiltPoints[i]);
+        m_markers[i]->setNumber(i + 1);
+    }
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+    for (int i = m_markers.size(); i < rebuiltPoints.size(); ++i) {
+        auto *marker = new MarkerItem(i + 1, m_markerRadius, m_markerFontSize, offset);
+        marker->setPos(rebuiltPoints[i]);
+        m_scene->addItem(marker);
+        m_markers.append(marker);
+    }
+
+    m_samples.clear();
+    for (int g = 0; g < fullGroups; ++g) {
+        SampleGroup grp;
+        ensureSampleSlots(grp);
+        int base = g * newStep;
+        for (int k = 0; k < newWing; ++k) {
+            grp.wingMarkers[k] = m_markers[base + k];
+        }
+        if (newProb) {
+            grp.probMarkers[0] = m_markers[base + newWing + 0];
+            grp.probMarkers[1] = m_markers[base + newWing + 1];
+        }
+        m_samples.append(grp);
+    }
+
+    rebuildMarkerNumbers();
+    pushUndoSnapshot(beforeSchemeSnap);
+    setWorkMode(m_workMode);
+    updateGroupList();
+
+    setFileDirty(true);
+    hideAnalysisTabs();
+    if (m_batchMode == BatchMode::Merge) {
+        syncCurrentPageToMergedData();
+    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+        syncCurrentInnerPageToSeparateData();
+    }
+
+    if (m_markers.isEmpty() && m_pixmapItem && m_workMode == WorkMode::Mark) {
+
+        updateTopConsoleIdleStatus();
+    } else {
+        setTopConsoleText(QString("Схема изменена на «%1»: образцов %2, всего меток %3")
+                          .arg(m_schemeCombo->currentText())
+                          .arg(fullGroups)
+                          .arg(m_markers.size()));
+    }
+    updateTopConsoleForSample(-1);
+    if (m_pixmapItem && m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+        promptMissingDpiDialog();
+    }
+
+}
+
+void MainWindow::setWorkMode(WorkMode mode)
+{
+    if (mode != WorkMode::Mark) {
+        m_autoModeSuppressed = false;
+    }
+
+    int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    bool isThreePointScheme = (schemeIdx == 0 || schemeIdx == 1);
+    if (isThreePointScheme && mode == WorkMode::AutoTwoPts) {
+        mode = WorkMode::Mark;
+        if (m_pixmapItem) {
+            setTopConsoleText("Авторасстановка по 2 точкам недоступна для схем на 3 метки. Включён ручной режим.");
+        }
+    }
+    if (mode == WorkMode::AutoTwoPts && m_pixmapItem && m_view && m_view->viewport()) {
+        QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+        if (m_view->viewport()->rect().contains(vpPos)) {
+            QPointF scenePos = m_view->mapToScene(vpPos);
+            for (int s = 0; s < m_samples.size(); ++s) {
+                if (isSampleIncomplete(s) &&
+                    (m_samples[s].wingContour.containsPoint(scenePos, Qt::OddEvenFill) ||
+                     m_samples[s].probContour.containsPoint(scenePos, Qt::OddEvenFill))) {
+                    m_hoveredIncompleteSample = s;
+                    m_autoModeSuppressed = true;
+                    if (m_modeAutoAct) m_modeAutoAct->setEnabled(false);
+                    if (m_modeMarkAct) m_modeMarkAct->setChecked(true);
+                    mode = WorkMode::Mark;
+                    break;
+                }
+            }
+        }
+    }
+
+    m_workMode = mode;
+    m_hasFirstAnchor = false;
+    if (m_anchorPreviewItem) {
+        m_anchorPreviewItem->setVisible(false);
+    }
+
+    bool canMoveMarkers = (m_workMode == WorkMode::Mark || m_workMode == WorkMode::AutoTwoPts);
+    for (MarkerItem *marker : m_markers) {
+        marker->setFlag(QGraphicsItem::ItemIsMovable, canMoveMarkers);
+        marker->setCursor(Qt::ArrowCursor);
+        marker->setAcceptedMouseButtons(canMoveMarkers ? Qt::AllButtons : Qt::RightButton);
+    }
+
+    applyCursorStyle(m_cursorStyle);
+    if (!m_pixmapItem) {
+        setTopConsoleText("");
+        return;
+    }
+    if (m_workMode == WorkMode::Pan) {
+        setTopConsoleText("Режим: Перемещение холста (перетаскивайте ЛКМ, Esc — ручная разметка)");
+    } else if (m_workMode == WorkMode::AutoTwoPts) {
+        setTopConsoleText("Авторасстановка (1/2): кликните 1-ю опорную точку — левый узел P1");
+    } else if (m_workMode == WorkMode::CalibrateDpi) {
+        setTopConsoleText("Калибровка DPI (1/2): кликните начальную точку эталонного отрезка (например, на шкале линейки)");
+    } else {
+        if (m_markers.isEmpty()) {
+            updateTopConsoleIdleStatus();
+        } else {
+            setTopConsoleText("Режим: Ручная разметка (ЛКМ — новая метка, ПКМ — удалить, Ctrl+ЛКМ — холст)");
+        }
+    }
+}
+bool MainWindow::isPointInsideCompletedPart(const QPointF &scenePos, int *outSampleIdx) const
+{
+    if (outSampleIdx) *outSampleIdx = -1;
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+
+    for (int s = 0; s < m_samples.size(); ++s) {
+        const SampleGroup &grp = m_samples[s];
+        bool wingComplete = (grp.activeWingCount() == wingReq);
+        bool probComplete = (hasProb && grp.activeProbCount() == 2);
+
+        if (wingComplete && !grp.wingContour.isEmpty() &&
+                grp.wingContour.containsPoint(scenePos, Qt::OddEvenFill)) {
+            if (outSampleIdx) *outSampleIdx = s;
+            return true;
+        }
+        if (probComplete && !grp.probContour.isEmpty() &&
+                grp.probContour.containsPoint(scenePos, Qt::OddEvenFill)) {
+            if (outSampleIdx) *outSampleIdx = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+void MainWindow::openFilesDialog()
+{
+    QFileDialog dialog(this, "Открыть файл", m_lastOpenDir);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog.setFileMode(QFileDialog::ExistingFiles);
+    dialog.setNameFilter(
+                "Все поддерживаемые (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff *.amp *.aek *.tps);;"
+                "Изображения (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff);;"
+                "Файлы разметки AMP (*.amp);;"
+                "Файлы AEK (*.aek);;"
+                "Файлы TPS (*.tps);;"
+                "Все файлы (*)"
+                );
+    dialog.setLabelText(QFileDialog::LookIn, "Папка:");
+    dialog.setLabelText(QFileDialog::FileName, "Имя файла:");
+    dialog.setLabelText(QFileDialog::FileType, "Тип файлов:");
+    dialog.setLabelText(QFileDialog::Accept, "Открыть");
+    dialog.setLabelText(QFileDialog::Reject, "Отмена");
+
+    if (dialog.exec() == QDialog::Accepted) {
+        const QStringList files = dialog.selectedFiles();
+        if (files.isEmpty()) return;
+        handleSelectedFiles(files);
+    }
+
+}
+
+
+void MainWindow::loadImageFromPath(const QString &imagePath)
+{
+    if (imagePath.isEmpty() || QImageReader::imageFormat(imagePath).isEmpty()) {
+        setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
+        return;
+    }
+    QImage image(imagePath);
+    if (!image.isNull()) {
+        m_currentAmpPath.clear();
+        m_currentImagePath = imagePath;
+        m_currentOpenedFilePath = imagePath;
+        m_tpsPoints.clear();
+
+        clearUndoHistory();
+        m_wingBadges.clear();
+        m_probBadges.clear();
+        m_samples.clear();
+        m_markers.clear();
+        m_groupList->clear();
+        m_scene->clear();
+
+        m_placeholderPixmapItem = nullptr;
+
+        m_hasFirstAnchor = false;
+        m_anchorPreviewItem = nullptr;
+        m_selectedMarkers.clear();
+        m_selectionRectItem = nullptr;
+        m_isSelectingRect = false;
+
+        int dpmX = image.dotsPerMeterX();
+        int dpmY = image.dotsPerMeterY();
+        double rawDpiX = (dpmX > 0) ? (dpmX * 0.0254) : 0.0;
+        double rawDpiY = (dpmY > 0) ? (dpmY * 0.0254) : 0.0;
+
+        // 96x96 dpi — это дефолтное экранное разрешение Qt/Windows при отсутствии метаданных DPI в файле
+        bool isDefaultScreenDpi = (qRound(rawDpiX) == 96 && qRound(rawDpiY) == 96);
+        if (rawDpiX > 0.0 && rawDpiY > 0.0 && !isDefaultScreenDpi) {
+            m_fileDetectedDpiX = rawDpiX;
+            m_fileDetectedDpiY = rawDpiY;
+        } else {
+            m_fileDetectedDpiX = 0.0;
+            m_fileDetectedDpiY = 0.0;
+        }
+        applyEffectiveDpi();
+        m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+        m_pixmapItem = m_scene->addPixmap(QPixmap::fromImage(image));
+        m_cachedGrayImage = image.convertToFormat(QImage::Format_Grayscale8);
+        QRectF imgRect = m_pixmapItem->boundingRect();
+        m_scene->setSceneRect(imgRect);
+
+        if (m_toggleGroupListAct && m_toggleGroupListAct->isChecked()) {
+            m_groupList->setVisible(true);
+        }
+        setWindowTitle("АМП 1.0.0 — " + QFileInfo(imagePath).fileName());
+        m_view->setStyleSheet("border: none;");
+        resetZoom();
+        setWorkMode(m_workMode);
+        m_pendingDpiEstimateMode = 0;
+        updateBottomConsoleFileStatus(imagePath, imagePath, true);
+        if (m_autoDetectDpi && m_imageDpiX <= 0.0 && !m_suppressDpiPrompt && currentSchemeHasProboscis()) {
+            promptMissingDpiDialog();
+        }
+
+    }
+}
+
+void MainWindow::saveFile()
+{
+    bool isMergedDoc = (m_batchMode == BatchMode::Merge) ||
+                       (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty());
+    if (!isMergedDoc && (!m_pixmapItem || m_currentImagePath.isEmpty())) return;
+    if (isMergedDoc && m_mergedPages.isEmpty() && m_separateInnerPages.isEmpty()) return;
+
+    if (m_currentAmpPath.isEmpty()) {
+        saveFileAs();
+        return;
+    }
+    if (writeAmpToPath(m_currentAmpPath)) {
+        setFileDirty(false);
+        setTopConsoleText("Разметка сохранена в файл: " + QFileInfo(m_currentAmpPath).fileName());
+    }
+}
+
+void MainWindow::saveFileAs()
+{
+    bool isMergedDoc = (m_batchMode == BatchMode::Merge) ||
+                       (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty());
+    if (!isMergedDoc && (!m_pixmapItem || m_currentImagePath.isEmpty())) return;
+    if (isMergedDoc && m_mergedPages.isEmpty() && m_separateInnerPages.isEmpty()) return;
+
+    const QVector<MergedPageData> &pagesRef =
+            (m_batchMode == BatchMode::Merge) ? m_mergedPages : m_separateInnerPages;
+
+    const QString baseName = isMergedDoc
+            ? QString("merged_%1").arg(QFileInfo(pagesRef.first().sourcePath).completeBaseName())
+            : QFileInfo(m_currentImagePath).completeBaseName();
+
+    const QString defaultBase = m_currentAmpPath.isEmpty()
+            ? (m_lastSaveDir + "/" + baseName + ".amp")
+            : m_currentAmpPath;
+    QFileDialog dialog(this, "Сохранить файл разметки (.amp)", defaultBase);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix("amp");
+    dialog.setNameFilter("Файлы разметки (.amp);;Все файлы (*)");
+    dialog.setLabelText(QFileDialog::LookIn, "Папка:");
+    dialog.setLabelText(QFileDialog::FileName, "Имя файла:");
+    dialog.setLabelText(QFileDialog::FileType, "Тип файлов:");
+    dialog.setLabelText(QFileDialog::Accept, "Сохранить");
+    dialog.setLabelText(QFileDialog::Reject, "Отмена");
+    if (dialog.exec() != QDialog::Accepted) return;
+    const QStringList selected = dialog.selectedFiles();
+    if (selected.isEmpty()) return;
+    QString savePath = selected.first();
+    if (!savePath.endsWith(".amp", Qt::CaseInsensitive)) {
+        savePath += ".amp";
+    }
+    if (writeAmpToPath(savePath)) {
+        setFileDirty(false);
+        m_currentAmpPath = savePath;
+        if (m_batchMode == BatchMode::Merge) {
+            m_isSavedMergedFile = true;
+            m_currentOpenedFilePath = savePath;
+        } else if (m_batchMode != BatchMode::Separate) {
+            m_currentOpenedFilePath = savePath;
+        }
+        m_lastSaveDir = QFileInfo(savePath).absolutePath();
+        saveSettings();
+        updateBottomConsoleContext();
+        setTopConsoleText("Разметка сохранена в файл: " + QFileInfo(savePath).fileName());
+    }
+
+
+}
+
+bool MainWindow::writeAmpToPath(const QString &savePath)
+{
+    bool isMergedDoc = (m_batchMode == BatchMode::Merge) ||
+                       (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty());
+    if (isMergedDoc) {
+        if (m_batchMode == BatchMode::Merge) {
+            syncCurrentPageToMergedData();
+        } else {
+            syncCurrentInnerPageToSeparateData();
+        }
+        const QVector<MergedPageData> &pagesToSave =
+                (m_batchMode == BatchMode::Merge) ? m_mergedPages : m_separateInnerPages;
+
+        QJsonObject root;
+        root["version"] = 2;
+        root["type"] = "merged";
+
+        QJsonObject styleObj;
+        styleObj["radius"] = m_markerRadius;
+        styleObj["fontSize"] = m_markerFontSize;
+        styleObj["offsetX"] = m_markerOffsetX;
+        styleObj["offsetY"] = m_markerOffsetY;
+        styleObj["shape"] = m_markerShape;
+        styleObj["penWidth"] = m_markerPenWidth;
+        styleObj["normalColor"] = m_markerNormalColor.name();
+        styleObj["selectedColor"] = m_markerSelectedColor.name();
+        styleObj["normalTextColor"] = m_markerNormalTextColor.name();
+        styleObj["selectedTextColor"] = m_markerSelectedTextColor.name();
+        root["markerStyle"] = styleObj;
+
+
+        QJsonArray pagesArray;
+        for (const MergedPageData &pg : pagesToSave) {
+            QJsonObject pObj;
+            pObj["sourcePath"] = pg.sourcePath;
+            pObj["imagePath"] = pg.imagePath;
+            pObj["hasImage"] = pg.hasImage;
+            pObj["schemeIndex"] = pg.schemeIndex;
+            pObj["dpiX"] = pg.dpiX;
+            pObj["dpiY"] = pg.dpiY;
+            pObj["scale"] = pg.scale;
+            pObj["fitToWindow"] = pg.fitToWindow;
+            pObj["hScroll"] = pg.hScroll;
+            pObj["vScroll"] = pg.vScroll;
+
+            QJsonArray mArr;
+            for (int i = 0; i < pg.points.size(); ++i) {
+                QJsonObject mObj;
+                mObj["number"] = i + 1;
+                mObj["x"] = pg.points[i].x();
+                mObj["y"] = pg.points[i].y();
+                mArr.append(mObj);
+            }
+            pObj["markers"] = mArr;
+            pagesArray.append(pObj);
+        }
+        root["pages"] = pagesArray;
+
+        QFile file(savePath);
+        if (!file.open(QIODevice::WriteOnly)) {
+            QMessageBox::warning(this, "Ошибка сохранения", "Не удалось записать склеенный файл:\n" + savePath);
+            return false;
+        }
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        file.close();
+        return true;
+    }
+
+    QJsonObject root;
+    root["version"] = 1;
+    root["type"] = "single";
+    root["imagePath"] = m_currentImagePath;
+
+    root["schemeIndex"] = m_schemeCombo->currentIndex();
+    root["schemeName"] = m_schemeCombo->currentText();
+    QJsonObject viewObj;
+    viewObj["scale"] = m_scale;
+    viewObj["panOffsetX"] = m_panOffset.x();
+    viewObj["panOffsetY"] = m_panOffset.y();
+    viewObj["fitToWindow"] = m_fitToWindow;
+    viewObj["hScroll"] = m_view->horizontalScrollBar()->value();
+    viewObj["vScroll"] = m_view->verticalScrollBar()->value();
+    root["view"] = viewObj;
+    QJsonObject styleObj;
+    styleObj["radius"] = m_markerRadius;
+    styleObj["fontSize"] = m_markerFontSize;
+    styleObj["offsetX"] = m_markerOffsetX;
+    styleObj["offsetY"] = m_markerOffsetY;
+    styleObj["shape"] = m_markerShape;
+    styleObj["penWidth"] = m_markerPenWidth;
+    styleObj["normalColor"] = m_markerNormalColor.name();
+    styleObj["selectedColor"] = m_markerSelectedColor.name();
+    styleObj["normalTextColor"] = m_markerNormalTextColor.name();
+    styleObj["selectedTextColor"] = m_markerSelectedTextColor.name();
+
+    root["markerStyle"] = styleObj;
+
+    QJsonArray markersArray;
+    for (int i = 0; i < m_markers.size(); ++i) {
+        QPointF pos = m_markers.at(i)->pos();
+        QJsonObject mObj;
+        mObj["number"] = i + 1;
+        mObj["x"] = pos.x();
+        mObj["y"] = pos.y();
+        markersArray.append(mObj);
+    }
+    root["markers"] = markersArray;
+    QFile file(savePath);
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, "Ошибка сохранения", "Не удалось записать файл:\n" + savePath);
+        return false;
+    }
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.close();
+    return true;
+}
+
+void MainWindow::loadAmpFromPath(const QString &ampPath)
+{
+    if (ampPath.isEmpty()) return;
+    m_lastSaveDir = QFileInfo(ampPath).absolutePath();
+    saveSettings();
+    QFile file(ampPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, "Ошибка открытия", "Не удалось прочитать файл:\n" + ampPath);
+        return;
+    }
+    QJsonParseError parseError;
+    QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    file.close();
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        QMessageBox::warning(this, "Ошибка формата", "Файл .amp поврежден или имеет неверный формат.");
+        return;
+    }
+    QJsonObject root = doc.object();
+    if (root.value("type").toString() == "merged" || root.contains("pages")) {
+        startMergeMode({ ampPath });
+        m_isSavedMergedFile = true;
+        m_currentAmpPath = ampPath;
+        m_currentOpenedFilePath = ampPath;
+        updateBottomConsoleContext();
+        return;
+    }
+
+    QString imagePath = root["imagePath"].toString();
+    bool imageFound = (!imagePath.isEmpty() && QFileInfo::exists(imagePath));
+    if (!imageFound && !imagePath.isEmpty()) {
+        QString fallbackPath = QFileInfo(ampPath).absolutePath() + "/" + QFileInfo(imagePath).fileName();
+        if (QFileInfo::exists(fallbackPath)) {
+            imagePath = fallbackPath;
+            imageFound = true;
+        }
+    }
+    if (!imageFound) {
+        int schemeIdx = 4;
+        if (root.contains("schemeName")) {
+            int foundIdx = m_schemeCombo->findText(root["schemeName"].toString());
+            if (foundIdx != -1) schemeIdx = foundIdx;
+        } else if (root.contains("schemeIndex")) {
+            schemeIdx = root["schemeIndex"].toInt(4);
+        }
+        int step = 8;
+        switch (schemeIdx) {
+        case 0: step = 3; break;
+        case 1: step = 5; break;
+        case 2: step = 7; break;
+        case 3: step = 9; break;
+        case 4: step = 8; break;
+        case 5: step = 10; break;
+        default: step = 8; break;
+        }
+        int totalMarkers = root["markers"].toArray().size();
+        int samplesCount = (step > 0) ? (totalMarkers / step) : 0;
+
+        closeImage();
+        m_currentOpenedFilePath = ampPath;
+        showPlaceholderImage();
+        populateReadOnlyGroupList(samplesCount);
+        updateBottomConsoleFileStatus(ampPath, imagePath, false);
+        return;
+    }
+
+
+    m_suppressDpiPrompt = true;
+    loadImageFromPath(imagePath);
+    m_suppressDpiPrompt = false;
+    if (!m_pixmapItem) return;
+    m_currentAmpPath = ampPath;
+    m_currentOpenedFilePath = ampPath;
+    QSignalBlocker comboBlocker(m_schemeCombo);
+    if (root.contains("schemeName")) {
+        int foundIdx = m_schemeCombo->findText(root["schemeName"].toString());
+        if (foundIdx != -1) {
+            m_schemeCombo->setCurrentIndex(foundIdx);
+        }
+    } else if (root.contains("schemeIndex")) {
+        int idx = root["schemeIndex"].toInt(4);
+        if (idx >= 0 && idx < m_schemeCombo->count()) {
+            m_schemeCombo->setCurrentIndex(idx);
+        }
+    }
+    comboBlocker.unblock();
+    m_prevSchemeIdx = m_schemeCombo->currentIndex();
+
+    if (root.contains("markerStyle") && root["markerStyle"].isObject()) {
+        QJsonObject styleObj = root["markerStyle"].toObject();
+        m_markerRadius = styleObj["radius"].toInt(m_markerRadius);
+        m_markerFontSize = styleObj["fontSize"].toInt(m_markerFontSize);
+        m_markerOffsetX = styleObj["offsetX"].toInt(m_markerOffsetX);
+        m_markerOffsetY = styleObj["offsetY"].toInt(m_markerOffsetY);
+        m_markerShape = styleObj["shape"].toInt(m_markerShape);
+        m_markerPenWidth = styleObj["penWidth"].toDouble(m_markerPenWidth);
+        if (styleObj.contains("normalColor")) m_markerNormalColor = QColor(styleObj["normalColor"].toString());
+        if (styleObj.contains("selectedColor")) m_markerSelectedColor = QColor(styleObj["selectedColor"].toString());
+        if (styleObj.contains("normalTextColor")) m_markerNormalTextColor = QColor(styleObj["normalTextColor"].toString());
+        if (styleObj.contains("selectedTextColor")) m_markerSelectedTextColor = QColor(styleObj["selectedTextColor"].toString());
+    }
+
+    clearMarkers();
+    QJsonArray markersArray = root["markers"].toArray();
+    for (const QJsonValue &val : markersArray) {
+        QJsonObject mObj = val.toObject();
+        QPointF pos(mObj["x"].toDouble(), mObj["y"].toDouble());
+        addMarkerAt(pos);
+    }
+    clearUndoHistory();
+    updateGroupList();
+
+    if (root.contains("view") && root["view"].isObject()) {
+        QJsonObject viewObj = root["view"].toObject();
+        m_fitToWindow = viewObj["fitToWindow"].toBool(false);
+        if (m_fitToWindow) {
+            resetZoom();
+        } else {
+            m_scale = viewObj["scale"].toDouble(1.0);
+            m_panOffset = QPointF(viewObj["panOffsetX"].toDouble(0.0),
+                                  viewObj["panOffsetY"].toDouble(0.0));
+            applyTransform();
+            m_view->horizontalScrollBar()->setValue(viewObj["hScroll"].toInt(0));
+            m_view->verticalScrollBar()->setValue(viewObj["vScroll"].toInt(0));
+            QPointF curCenter = m_view->mapToScene(m_view->viewport()->rect().center());
+            centerOnClamped(curCenter);
+            updateZoomActions();
+
+        }
+    }
+    updateBottomConsoleFileStatus(ampPath, imagePath, true);
+    updateTopConsoleForSample(-1);
+    if (m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+        promptMissingDpiDialog();
+    }
+    setFileDirty(false);
+
+
+}
+void MainWindow::loadAekFromPath(const QString &aekPath)
+{
+    if (aekPath.isEmpty()) return;
+    m_lastOpenDir = QFileInfo(aekPath).absolutePath();
+    saveSettings();
+    QFile file(aekPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, "Ошибка открытия", "Не удалось прочитать файл:\n" + aekPath);
+        return;
+    }
+    QStringList lines;
+    QTextStream in(&file);
+    while (!in.atEnd()) {
+        lines.append(in.readLine().trimmed());
+    }
+    file.close();
+    if (lines.size() < 9) {
+        QMessageBox::warning(this, "Ошибка формата AEK", "Файл .aek слишком короткий или повреждён.");
+        return;
+    }
+    QString imagePath = lines[0];
+    bool imageFound = (!imagePath.isEmpty() && QFileInfo::exists(imagePath));
+    if (!imageFound && !imagePath.isEmpty()) {
+        QString fallbackPath = QFileInfo(aekPath).absolutePath() + "/" + QFileInfo(imagePath).fileName();
+        if (QFileInfo::exists(fallbackPath)) {
+            imagePath = fallbackPath;
+            imageFound = true;
+        }
+    }
+    if (!imageFound) {
+        int wingPts = lines[4].toInt();
+        bool hasProb = (lines[5].toInt() == 1);
+        int step = 8;
+        if (wingPts == 3) step = hasProb ? 5 : 3;
+        else if (wingPts == 7) step = hasProb ? 9 : 7;
+        else if (wingPts == 8) step = hasProb ? 10 : 8;
+
+        int ptsCount = 0;
+        for (int i = 8; i < lines.size(); ++i) {
+            if (lines[i].isEmpty()) continue;
+            const QStringList parts = lines[i].split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+            if (parts.size() >= 2) {
+                bool okX = false, okY = false;
+                parts[0].toDouble(&okX);
+                parts[1].toDouble(&okY);
+                if (okX && okY) ptsCount++;
+            }
+        }
+        int samplesCount = (step > 0) ? (ptsCount / step) : 0;
+
+        closeImage();
+        m_currentOpenedFilePath = aekPath;
+        showPlaceholderImage();
+        populateReadOnlyGroupList(samplesCount);
+        updateBottomConsoleFileStatus(aekPath, imagePath, false);
+        return;
+    }
+
+    bool okScale = false;
+    double scalePercent = lines[1].toDouble(&okScale);
+    if (!okScale || scalePercent <= 0.0) {
+        scalePercent = 100.0;
+    }
+    int wingPts = lines[4].toInt();
+    bool hasProb = (lines[5].toInt() == 1);
+    int schemeIdx = 4;
+    if (wingPts == 3) {
+        schemeIdx = hasProb ? 1 : 0;
+    } else if (wingPts == 7) {
+        schemeIdx = hasProb ? 3 : 2;
+    } else if (wingPts == 8) {
+        schemeIdx = hasProb ? 5 : 4;
+    } else {
+        QMessageBox::warning(this, "Ошибка формата AEK",
+                             QString("Неподдерживаемое количество меток крыла в строке 5: %1").arg(lines[4]));
+        return;
+    }
+    QVector<QPointF> aekPoints;
+    for (int i = 8; i < lines.size(); ++i) {
+        if (lines[i].isEmpty()) continue;
+        const QStringList parts = lines[i].split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+        if (parts.size() >= 2) {
+            bool okX = false, okY = false;
+            double x = parts[0].toDouble(&okX);
+            double y = parts[1].toDouble(&okY);
+            if (okX && okY) {
+                aekPoints.append(QPointF(x, y));
+            }
+        }
+    }
+    m_suppressDpiPrompt = true;
+    loadImageFromPath(imagePath);
+    m_suppressDpiPrompt = false;
+    if (!m_pixmapItem) return;
+    m_currentOpenedFilePath = aekPath;
+    QSignalBlocker comboBlocker(m_schemeCombo);
+    m_schemeCombo->setCurrentIndex(schemeIdx);
+    comboBlocker.unblock();
+    m_prevSchemeIdx = schemeIdx;
+
+    clearMarkers();
+    for (const QPointF &pt : aekPoints) {
+        addMarkerAt(pt);
+    }
+    clearUndoHistory();
+    setWorkMode(m_workMode);
+    updateGroupList();
+    m_fitToWindow = false;
+    m_scale = qBound(0.05, scalePercent / 100.0, 15.0);
+    applyTransform();
+    updateZoomActions();
+
+    if (!m_samples.isEmpty()) {
+        int lastIdx = m_samples.size() - 1;
+        m_groupList->setCurrentRow(lastIdx);
+        const SampleGroup &lastGrp = m_samples[lastIdx];
+        int p6Slot = (lastGrp.wingMarkers.size() == 3) ? 1
+                   : (lastGrp.wingMarkers.size() == 7) ? 4 : 5;
+
+        QPointF focusPt;
+        bool hasPt = false;
+        if (p6Slot < lastGrp.wingMarkers.size() && lastGrp.wingMarkers[p6Slot]) {
+            focusPt = lastGrp.wingMarkers[p6Slot]->pos();
+            hasPt = true;
+        } else {
+            for (MarkerItem *m : lastGrp.wingMarkers) {
+                if (m) { focusPt = m->pos(); hasPt = true; break; }
+            }
+            if (!hasPt) {
+                for (MarkerItem *m : lastGrp.probMarkers) {
+                    if (m) { focusPt = m->pos(); hasPt = true; break; }
+                }
+            }
+        }
+
+        if (hasPt) {
+            centerOnClamped(focusPt);
+        }
+    }
+
+    updateBottomConsoleFileStatus(aekPath, imagePath, true);
+    updateTopConsoleForSample(-1);
+    if (m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+        promptMissingDpiDialog();
+    }
+    setFileDirty(false);
+
+
+
+}
+void MainWindow::loadTpsFromPath(const QString &tpsPath)
+{
+    if (tpsPath.isEmpty()) return;
+    m_lastOpenDir = QFileInfo(tpsPath).absolutePath();
+    saveSettings();
+    QFile file(tpsPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, "Ошибка открытия", "Не удалось прочитать файл:\n" + tpsPath);
+        return;
+    }
+    QVector<QPointF> tpsPoints;
+    QString linkedImageName;
+    QTextStream in(&file);
+    while (!in.atEnd()) {
+        QString line = in.readLine().trimmed();
+        if (line.isEmpty()) continue;
+        if (line.startsWith("LM=", Qt::CaseInsensitive)) {
+            continue;
+        } else if (line.startsWith("IMAGE=", Qt::CaseInsensitive)) {
+            linkedImageName = line.mid(6).trimmed();
+        } else {
+            const QStringList parts = line.split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+            if (parts.size() >= 2) {
+                bool okX = false, okY = false;
+                double x = parts[0].toDouble(&okX);
+                double y = parts[1].toDouble(&okY);
+                if (okX && okY) {
+                    tpsPoints.append(QPointF(x, -y));
+                }
+            }
+        }
+    }
+    file.close();
+    if (tpsPoints.isEmpty()) {
+        QMessageBox::warning(this, "Ошибка формата TPS", "В файле не найдено ни одной координаты меток.");
+        return;
+    }
+    closeImage();
+    m_currentOpenedFilePath = tpsPath;
+    showPlaceholderImage();
+
+    QSignalBlocker blocker(m_schemeCombo);
+    m_schemeCombo->setCurrentIndex(4);
+    blocker.unblock();
+    m_prevSchemeIdx = m_schemeCombo->currentIndex();
+    int samplesCount = tpsPoints.size() / 8;
+    populateReadOnlyGroupList(samplesCount);
+    updateGroupListHighlights();
+
+
+    QString infoTitle = QFileInfo(tpsPath).fileName();
+    if (!linkedImageName.isEmpty()) {
+        infoTitle += " (" + linkedImageName + ")";
+    }
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg =  isDark ? "#52525B" : "#DCE0E7";//цвет плашки
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+    const QString tpsName = QFileInfo(tpsPath).fileName().toHtmlEscaped();
+
+    setBottomConsoleSections(
+                QString("Режим: <span style='background-color: %1; color: %2;'>&nbsp;Обработка отдельного файла&nbsp;</span>.&nbsp; "
+                        "Открыт файл: <span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, tpsName),
+                "",
+                ""
+                );
+
+    m_tpsPoints = tpsPoints;
+    m_lastAnalysis = runMorphometricAnalysis(m_tpsPoints, 4);
+    updateGroupListHighlights();
+    updateZoomActions();
+
+    if (m_tabWidget) {
+        m_tabWidget->setCurrentIndex(0);
+    }
+    updateTopConsoleForSample(-1);
+}
+
+void MainWindow::populateReadOnlyGroupList(int count)
+{
+    if (!m_groupList) return;
+    m_groupList->clear();
+    if (count <= 0) {
+        m_groupList->setVisible(false);
+        return;
+    }
+
+    for (int i = 1; i <= count; ++i) {
+        auto *item = new QListWidgetItem(QString::number(i));
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setSizeHint(QSize(44, 20));
+        // Делаем элемент неактивным (отключаем клик и выделение)
+        item->setFlags(Qt::NoItemFlags);
+        m_groupList->addItem(item);
+    }
+
+    if (m_toggleGroupListAct && m_toggleGroupListAct->isChecked()) {
+        m_groupList->setVisible(true);
+    }
+    QTimer::singleShot(0, this, [this]() { fitPlaceholderImage(); });
+}
+
+void MainWindow::closeImage()
+{
+    m_groupList->setVisible(false);
+    clearUndoHistory();
+    m_wingBadges.clear();
+    m_probBadges.clear();
+    m_samples.clear();
+
+    m_markers.clear();
+    m_groupList->clear();
+    m_scene->clear();
+
+    m_hasFirstAnchor = false;
+    m_autoModeSuppressed = false;
+    m_hoveredIncompleteSample = -1;
+    m_anchorPreviewItem = nullptr;
+    m_selectedMarkers.clear();
+    m_selectionRectItem = nullptr;
+    m_isSelectingRect = false;
+    m_pixmapItem = nullptr;
+    m_placeholderPixmapItem = nullptr;
+
+    m_cachedGrayImage = QImage();
+    m_currentImagePath.clear();
+    m_currentAmpPath.clear();
+    m_currentOpenedFilePath.clear();
+    m_tpsPoints.clear();
+
+    m_pendingDpiEstimateMode = 0;
+    m_imageDpiX = 0.0;
+    m_imageDpiY = 0.0;
+    m_pxPerMmX = 0.0;
+    m_pxPerMmY = 0.0;
+    m_modeMarkAct->setChecked(true);
+    setWorkMode(WorkMode::Mark);
+    setWindowTitle("АМП 1.0.0");
+    m_scene->setSceneRect(QRectF());
+    m_view->resetTransform();
+    m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_cursorOverCompleteSample = false;
+    m_cursorOutsideImage = false;
+    setDropHighlight(false);
+    updateZoomActions();
+    setTopConsoleText("");
+    setBottomConsoleSections("", "", "");
+    m_fileDetectedDpiX = 0.0;
+    m_fileDetectedDpiY = 0.0;
+    applyEffectiveDpi();
+    m_resultsTable->clear();
+    m_kartashevTable->clear();
+    m_kartashevGauge->setValue(0);
+    m_fullscreenResultsTable = 0;
+    m_lastAnalysis = AnalysisResult();
+    if (m_leftResWidget) m_leftResWidget->setVisible(true);
+    if (m_rightResWidget) m_rightResWidget->setVisible(true);
+    m_tpsPoints.clear();
+    m_separateInnerPages.clear();
+    m_currentSeparateInnerIdx = -1;
+    updateCanvasNavButtons();
+    hideAnalysisTabs();
+    setFileDirty(false);
+}
+void MainWindow::showPlaceholderImage()
+{
+    if (!m_scene || !m_view || m_pixmapItem) return;
+
+    m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    if (!m_placeholderPixmapItem) {
+        QPixmap pm(":/Images/5.jpg");
+        if (pm.isNull()) return;
+        m_placeholderPixmapItem = m_scene->addPixmap(pm);
+        m_placeholderPixmapItem->setZValue(-100);
+        m_scene->setSceneRect(m_placeholderPixmapItem->boundingRect());
+    }
+    fitPlaceholderImage();
+}
+void MainWindow::fitPlaceholderImage()
+{
+    if (!m_placeholderPixmapItem || !m_view || m_pixmapItem) return;
+
+    QRectF imgRect = m_placeholderPixmapItem->boundingRect();
+    QSizeF viewSize = m_view->viewport()->size();
+    if (imgRect.isEmpty() || viewSize.isEmpty()) return;
+
+    double scaleX = viewSize.width() / imgRect.width();
+    double scaleY = viewSize.height() / imgRect.height();
+
+    m_view->resetTransform();
+    m_view->scale(scaleX, scaleY);
+    m_view->centerOn(imgRect.center());
+}
+
+
+void MainWindow::updateGroupListHighlights()
+{
+    if (!m_groupList) return;
+
+    int count = m_groupList->count();
+    for (int i = 0; i < count; ++i) {
+        QListWidgetItem *item = m_groupList->item(i);
+        if (!item) continue;
+
+        bool hasError = false;
+        QString reason;
+
+        // 1. Если загружено изображение — проверяем нехватку меток (для всех образцов, кроме последнего)
+        if (m_pixmapItem && i < m_samples.size()) {
+            bool isLast = (i == m_samples.size() - 1);
+            if (!isLast && isSampleIncomplete(i)) {
+                hasError = true;
+                reason = "На образце не проставлены все необходимые метки";
+            }
+        }
+
+        // 2. Проверяем выход морфометрических индексов за допустимые границы (ошибка расстановки меток)
+        if (!hasError && m_lastAnalysis.valid) {
+            int resIdx = m_lastAnalysis.sampleNumbers.indexOf(i + 1);
+            if (resIdx >= 0) {
+                QString errText = validateSampleMarkers(i, resIdx);
+                if (!errText.isEmpty()) {
+                    hasError = true;
+                    reason = errText;
+                }
+            }
+        }
+
+        if (hasError) {
+            item->setBackground(QBrush(QColor("#DC2626")));
+            item->setForeground(QBrush(Qt::white));
+            item->setToolTip(reason);
+        } else {
+            // Сбрасываем индивидуальную заливку, чтобы применялся стандартный стиль QListWidget из applyTheme()
+            item->setData(Qt::BackgroundRole, QVariant());
+            item->setData(Qt::ForegroundRole, QVariant());
+            item->setToolTip(QString("Образец №%1").arg(i + 1));
+        }
+    }
+     m_groupList->viewport()->update();
+}
+
+void MainWindow::showAboutDialog()
+{
+    QMessageBox::about(
+                this,
+                "О программе",
+                "АМП 1.0.0 — Автоматизированная морфометрия пчёл\n\n"
+                "Программа для расстановки порядковых меток на изображениях крыльев и хоботков, "
+                "работы с файлами .amp, .aek, .tps и расчёта морфометрических индексов.\n\n"
+                "Управление:\n"
+                "• 1 — Ручная разметка (ЛКМ — метка, ПКМ — удалить)\n"
+                "• 2 — Перемещение холста (или Ctrl + ЛКМ)\n"
+                "• 3 — Авторасстановка меток по 2 опорным точкам (P1, P2)\n"
+                "• Shift + ЛКМ — выделение группы меток рамкой\n"
+                "• Esc — снять выделение / вернуться в ручной режим\n"
+                "• Ctrl + Колесо мыши — масштаб относительно курсора\n"
+                "• F5 — начать анализ (рассчитать индексы)"
+                );
+}
+
+
+bool MainWindow::eventFilter(QObject *watched, QEvent *event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        if (!m_tabWidget || m_tabWidget->currentIndex() == 0) {
+            if (ke->key() == Qt::Key_Left || ke->key() == Qt::Key_Right) {
+                int delta = (ke->key() == Qt::Key_Right) ? 1 : -1;
+                if (m_batchMode == BatchMode::Merge) {
+                    navigateMergedPage(delta);
+                    return true;
+                }
+                if (m_batchMode == BatchMode::Separate) {
+                    navigateSeparateFile(delta);
+                    return true;
+                }
+            }
+            if (ke->key() == Qt::Key_Up || ke->key() == Qt::Key_Down) {
+                int delta = (ke->key() == Qt::Key_Down) ? 1 : -1;
+                if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                    navigateSeparateInnerPage(delta);
+                    return true;
+                }
+            }
+        }
+    }
+if (event->type() == QEvent::MouseButtonDblClick) {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        if (mouseEvent->button() == Qt::LeftButton) {
+            if (m_resultsTable && watched == m_resultsTable->viewport()) {
+                toggleResultsTableFullscreen(1);
+                return true;
+            }
+            if (m_kartashevTable && watched == m_kartashevTable->viewport()) {
+                toggleResultsTableFullscreen(2);
+                return true;
+            }
+        }
+    }
+
+    QTableWidget *targetTbl = nullptr;
+    if (m_resultsTable && watched == m_resultsTable->viewport()) targetTbl = m_resultsTable;
+    else if (m_kartashevTable && watched == m_kartashevTable->viewport()) targetTbl = m_kartashevTable;
+
+    if (targetTbl) {
+        const int grabMargin = 5;
+
+        auto findHitEdges = [&](const QPoint &pos, int &outCol, int &outRow) {
+            outCol = -1;
+            outRow = -1;
+            int rAt = targetTbl->rowAt(pos.y());
+            int cAt = targetTbl->columnAt(pos.x());
+
+            for (int c = 0; c < targetTbl->columnCount(); ++c) {
+                int rightEdge = targetTbl->columnViewportPosition(c) + targetTbl->columnWidth(c);
+                if (qAbs(pos.x() - rightEdge) <= grabMargin) {
+                    if (rAt >= 0 && c + 1 < targetTbl->columnCount()) {
+                        int rootC = c;
+                        while (rootC > 0 && targetTbl->columnSpan(rAt, rootC - 1) > (c - (rootC - 1))) {
+                            --rootC;
+                        }
+                        int rootSpan = targetTbl->columnSpan(rAt, rootC);
+                        if (rootC + rootSpan - 1 > c) {
+                            continue;
+                        }
+                    }
+                    outCol = c;
+                    break;
+                }
+            }
+
+            for (int r = 0; r < targetTbl->rowCount(); ++r) {
+                int bottomEdge = targetTbl->rowViewportPosition(r) + targetTbl->rowHeight(r);
+                if (qAbs(pos.y() - bottomEdge) <= grabMargin) {
+                    if (cAt >= 0 && r + 1 < targetTbl->rowCount()) {
+                        int rootR = r;
+                        while (rootR > 0 && targetTbl->rowSpan(rootR - 1, cAt) > (r - (rootR - 1))) {
+                            --rootR;
+                        }
+                        int rootSpan = targetTbl->rowSpan(rootR, cAt);
+                        if (rootR + rootSpan - 1 > r) {
+                            continue;
+                        }
+                    }
+                    outRow = r;
+                    break;
+                }
+            }
+        };
+
+        if (event->type() == QEvent::MouseMove) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (m_resizingTable == targetTbl) {
+                QPoint delta = me->pos() - m_resizeStartPos;
+                if (m_resizingCol >= 0) {
+                    int newW = qMax(30, m_resizeStartColW + delta.x());
+                    targetTbl->setColumnWidth(m_resizingCol, newW);
+                }
+                if (m_resizingRow >= 0) {
+                    int newH = qMax(18, m_resizeStartRowH + delta.y());
+                    targetTbl->setRowHeight(m_resizingRow, newH);
+                    if (targetTbl == m_kartashevTable) {
+                        int totalTableH = 2;
+                        for (int r = 0; r < m_kartashevTable->rowCount(); ++r) {
+                            totalTableH += m_kartashevTable->rowHeight(r);
+                        }
+                        int hScrollH = m_kartashevTable->horizontalScrollBar()
+                                ? m_kartashevTable->horizontalScrollBar()->sizeHint().height()
+                                : 16;
+                        m_kartashevTable->setFixedHeight(totalTableH + hScrollH);
+                    }
+                }
+                return true;
+            }
+
+            int hitCol = -1, hitRow = -1;
+            findHitEdges(me->pos(), hitCol, hitRow);
+
+            if (hitCol >= 0 && hitRow >= 0) {
+                targetTbl->viewport()->setCursor(Qt::SizeFDiagCursor);
+            } else if (hitCol >= 0) {
+                targetTbl->viewport()->setCursor(Qt::SplitHCursor);
+            } else if (hitRow >= 0) {
+                targetTbl->viewport()->setCursor(Qt::SplitVCursor);
+            } else {
+                targetTbl->viewport()->unsetCursor();
+            }
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::RightButton && targetTbl == m_resultsTable) {
+                int r = targetTbl->rowAt(me->pos().y());
+                int c = targetTbl->columnAt(me->pos().x());
+                int maxSampleRow = (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+                                  ? totalMergedSamplesCount()
+                                  : (!m_samples.isEmpty() ? m_samples.size() : m_lastAnalysis.fullGroups);
+                if (c == 0 && r >= 1 && r <= maxSampleRow) {
+                    int sampleNum = targetTbl->item(r, 0) ? targetTbl->item(r, 0)->text().toInt() : r;
+                    int sampleIdx = sampleNum - 1;
+
+                    bool targetHasImage = (m_pixmapItem != nullptr);
+                    if (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty()) {
+                        int pgIdx = findMergedPageForGlobalSample(sampleIdx);
+                        targetHasImage = (pgIdx >= 0 && pgIdx < m_mergedPages.size() && m_mergedPages[pgIdx].hasImage);
+                    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                        int running = 0;
+                        targetHasImage = false;
+                        for (const MergedPageData &pg : m_separateInnerPages) {
+                            if (sampleIdx >= running && sampleIdx < running + pg.sampleCount) {
+                                targetHasImage = pg.hasImage;
+                                break;
+                            }
+                            running += pg.sampleCount;
+                        }
+                    }
+
+                    if (!targetHasImage) {
+                        QMessageBox::information(
+                            this,
+                            "Переход невозможен",
+                            "Переход к выбранному образцу невозможен ввиду отсутствия файла изображения."
+                        );
+                        return true;
+                    }
+
+                    if (m_tabWidget) m_tabWidget->setCurrentIndex(0);
+                    if (m_groupList && sampleIdx >= 0 && sampleIdx < m_groupList->count()) {
+                        m_groupList->setCurrentRow(sampleIdx);
+                        emit m_groupList->itemClicked(m_groupList->item(sampleIdx));
+                    }
+                    return true;
+                }
+            }
+            if (me->button() == Qt::LeftButton) {
+                int hitCol = -1, hitRow = -1;
+                findHitEdges(me->pos(), hitCol, hitRow);
+
+                if (hitCol >= 0 || hitRow >= 0) {
+                    m_resizingTable = targetTbl;
+                    m_resizingCol = hitCol;
+                    m_resizingRow = hitRow;
+                    m_resizeStartPos = me->pos();
+                    m_resizeStartColW = (hitCol >= 0) ? targetTbl->columnWidth(hitCol) : 0;
+                    m_resizeStartRowH = (hitRow >= 0) ? targetTbl->rowHeight(hitRow) : 0;
+                    return true;
+                }
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton && m_resizingTable == targetTbl) {
+                m_resizingTable = nullptr;
+                m_resizingCol = -1;
+                m_resizingRow = -1;
+                targetTbl->viewport()->unsetCursor();
+                captureResultsLayoutState();
+                return true;
+            }
+        } else if (event->type() == QEvent::Leave && m_resizingTable != targetTbl) {
+            targetTbl->viewport()->unsetCursor();
+        }
+    }
+
+    if (m_breedsTable && watched == m_breedsTable->viewport() && event->type() == QEvent::Leave) {
+        if (m_breedsEditMode == BreedsEditMode::None) {
+            updateBreedsHoverHighlight(-1, -1);
+        }
+    }
+
+    if (m_breedsTable && watched == m_breedsTable && event->type() == QEvent::KeyRelease) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        int key = ke->key();
+        if (m_breedsValidationAlertActive) {
+            if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space || key == Qt::Key_Escape) {
+                m_breedsValidationAlertActive = false;
+            }
+            return true;
+        }
+
+        if (m_breedsEditMode == BreedsEditMode::InsertNew && m_breedsActiveRow >= 2) {
+            int curCol = m_breedsTable->currentColumn();
+            if (key == Qt::Key_Right) {
+                if (curCol >= 1 && curCol < 10) {
+                    QTableWidgetItem *curItem = m_breedsTable->item(m_breedsActiveRow, curCol);
+                    QString curTxt = curItem ? curItem->text().trimmed() : QString();
+                    if (!curTxt.isEmpty() && curTxt != ">>") {
+
+                        int nextCol = curCol + 1;
+                        for (int c = 1; c <= 10; ++c) {
+                            auto *it = m_breedsTable->item(m_breedsActiveRow, c);
+                            if (it) it->setFlags(c == nextCol
+                                ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
+                                : Qt::ItemIsEnabled);
+                        }
+                        m_breedsTable->setCurrentCell(m_breedsActiveRow, nextCol);
+                        auto *nextIt = m_breedsTable->item(m_breedsActiveRow, nextCol);
+                        if (nextIt && nextIt->text().isEmpty()) {
+                            m_breedsIgnoreCellChange = true;
+                            nextIt->setText(">>");
+                            m_breedsIgnoreCellChange = false;
+                        }
+                    }
+                }
+                return true;
+            }
+            if (key == Qt::Key_Left) {
+                if (curCol > 1 && curCol <= 10) {
+                    int prevCol = curCol - 1;
+                    for (int c = 1; c <= 10; ++c) {
+                        auto *it = m_breedsTable->item(m_breedsActiveRow, c);
+                        if (it) it->setFlags(c == prevCol
+                            ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
+                            : Qt::ItemIsEnabled);
+                    }
+                    m_breedsTable->setCurrentCell(m_breedsActiveRow, prevCol);
+                }
+                return true;
+            }
+            if (key == Qt::Key_Escape) {
+                cancelBreedsOperation();
+                return true;
+            }
+        } else if (m_breedsEditMode == BreedsEditMode::EditRow && m_breedsActiveRow >= 2) {
+            if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+                if (m_breedsTable->findChild<QLineEdit *>() != nullptr) {
+                    return false;
+                }
+                int breedIdx = m_breedsActiveRow - 2;
+
+
+                bool hasChanges = false;
+                if (breedIdx >= 0 && breedIdx < m_breedStandards.size() && breedIdx < m_breedsBackupList.size()) {
+                    const BreedStandard &curB = m_breedStandards[breedIdx];
+                    const BreedStandard &oldB = m_breedsBackupList[breedIdx];
+                    hasChanges = (curB.name != oldB.name || curB.latinName != oldB.latinName ||
+                                  qAbs(curB.ciMin - oldB.ciMin) > 1e-9 || qAbs(curB.ciMax - oldB.ciMax) > 1e-9 ||
+                                  qAbs(curB.dsaMin - oldB.dsaMin) > 1e-9 || qAbs(curB.dsaMax - oldB.dsaMax) > 1e-9 ||
+                                  qAbs(curB.hiMin - oldB.hiMin) > 1e-9 || qAbs(curB.hiMax - oldB.hiMax) > 1e-9 ||
+                                  qAbs(curB.probMin - oldB.probMin) > 1e-9 || qAbs(curB.probMax - oldB.probMax) > 1e-9);
+                }
+
+                if (hasChanges) {
+                    QMessageBox msgBox(this);
+                    msgBox.setWindowTitle("Запрос сохранения изменений");
+                    msgBox.setIcon(QMessageBox::Warning);
+                    msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                                   "Сохранить сделанные изменения? При выборе пункта ПРИМЕНИТЬ возможно использовать "
+                                   "измененные данные только до перезапуска программы!</td></tr></table>");
+                    QPushButton *saveBtn  = msgBox.addButton("Сохранить", QMessageBox::AcceptRole);
+                    QPushButton *applyBtn = msgBox.addButton("Применить", QMessageBox::DestructiveRole);
+                    QPushButton *rejBtn   = msgBox.addButton("Отказаться", QMessageBox::RejectRole);
+                    msgBox.exec();
+
+                    QAbstractButton *clicked = msgBox.clickedButton();
+                    if (clicked == saveBtn) {
+                        saveBreedsToSettings();
+                        setTopConsoleText("Изменения эталонов пород сохранены");
+                    } else if (clicked == applyBtn) {
+                        setTopConsoleText("Изменения эталонов пород применены до перезапуска программы");
+                    } else {
+                        Q_UNUSED(rejBtn);
+                        m_breedStandards = m_breedsBackupList;
+                        setTopConsoleText("Изменения эталонов пород отменены");
+                    }
+                }
+
+                m_breedsEditMode = BreedsEditMode::None;
+                m_breedsActiveRow = -1;
+                m_breedsBackupList.clear();
+                resetBreedsHintText();
+                rebuildBreedsTable();
+                m_breedsTable->clearFocus();
+                return true;
+            }
+            if (key == Qt::Key_Escape) {
+                cancelBreedsOperation();
+                return true;
+            }
+        }
+    }
+
+    if (watched == m_view->viewport() && event->type() == QEvent::Resize) {
+        updateCanvasNavButtons();
+    }
+
+    if (watched == m_view->viewport() && m_pixmapItem) {
+
+
+        auto isCursorOverImage = [&](const QPoint &vpPos) -> bool {
+            QPointF scenePt = m_view->mapToScene(vpPos);
+            QPointF itemPt = m_pixmapItem->mapFromScene(scenePt);
+            return m_pixmapItem->contains(itemPt);
+        };
+
+        if (event->type() == QEvent::Wheel) {
+            auto *wheelEvent = static_cast<QWheelEvent *>(event);
+            if (wheelEvent->modifiers() & Qt::ControlModifier) {
+                if (!isCursorOverImage(wheelEvent->position().toPoint())) {
+                    return true;
+                }
+                if (wheelEvent->angleDelta().y() > 0) {
+                    zoomAt(1.25, wheelEvent->position());
+                } else if (wheelEvent->angleDelta().y() < 0) {
+                    zoomAt(0.8, wheelEvent->position());
+                }
+                return true;
+            }
+        }
+
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+
+            if (mouseEvent->button() == Qt::RightButton) {
+                bool hasSelectionRect = (m_selectionRectItem && m_selectionRectItem->isVisible());
+                if (!m_selectedMarkers.isEmpty() || hasSelectionRect) {
+                    removeSelectedMarkers();
+                    return true;
+                }
+                if ((m_workMode == WorkMode::AutoTwoPts || m_workMode == WorkMode::CalibrateDpi) && m_hasFirstAnchor) {
+                    m_hasFirstAnchor = false;
+                    if (m_anchorPreviewItem) m_anchorPreviewItem->setVisible(false);
+                    setTopConsoleText(m_workMode == WorkMode::CalibrateDpi
+                                      ? "Калибровка DPI (1/2): начальная точка отменена. Кликните начальную точку отрезка"
+                                      : "Авторасстановка (1/2): выбор P1 отменён. Кликните левый узел P1");
+                    return true;
+                }
+
+                QPointF scenePos = m_view->mapToScene(mouseEvent->pos());
+                QGraphicsItem *clickedItem = m_scene->itemAt(scenePos, m_view->transform());
+
+                MarkerItem *marker = dynamic_cast<MarkerItem *>(clickedItem);
+                if (!marker && clickedItem && clickedItem->parentItem()) {
+                    marker = dynamic_cast<MarkerItem *>(clickedItem->parentItem());
+                }
+
+                if (marker) {
+                    removeMarker(marker);
+                    return true;
+                }
+            }
+
+            if (mouseEvent->button() == Qt::LeftButton) {
+                if (mouseEvent->modifiers() & Qt::ShiftModifier) {
+                    clearMarkerSelection();
+                    m_isSelectingRect = true;
+                    m_selectStartScenePos = m_view->mapToScene(mouseEvent->pos());
+                    if (!m_selectionRectItem) {
+                        m_selectionRectItem = m_scene->addRect(
+                                    QRectF(m_selectStartScenePos, m_selectStartScenePos),
+                                    QPen(QColor("#0078D7"), 1.5, Qt::DashLine),
+                                    QBrush(QColor(0, 120, 215, 45))
+                                    );
+                        m_selectionRectItem->setZValue(950);
+                    } else {
+                        m_selectionRectItem->setRect(QRectF(m_selectStartScenePos, m_selectStartScenePos));
+                    }
+                    m_selectionRectItem->setVisible(true);
+                    m_view->setCursor(Qt::ArrowCursor);
+                    m_view->viewport()->setCursor(Qt::ArrowCursor);
+                    return true;
+                }
+
+                if (!m_selectedMarkers.isEmpty() || (m_selectionRectItem && m_selectionRectItem->isVisible())) {
+                    clearMarkerSelection();
+                    setTopConsoleText("Выделение меток снято");
+                    return true;
+                }
+
+                QPoint clickVpPos = mouseEvent->pos();
+                QPointF clickScenePos = m_view->mapToScene(clickVpPos);
+                QGraphicsItem *itemUnderCursor = m_scene->itemAt(clickScenePos, m_view->transform());
+                MarkerItem *hitMarker = dynamic_cast<MarkerItem *>(itemUnderCursor);
+                if (!hitMarker && itemUnderCursor && itemUnderCursor->parentItem()) {
+                    hitMarker = dynamic_cast<MarkerItem *>(itemUnderCursor->parentItem());
+                }
+                if (!hitMarker) {
+                    double bestPxDist = qMax(12.0, m_markerRadius + 6.0);
+                    for (MarkerItem *m : m_markers) {
+                        if (!m) continue;
+                        QPoint mVpPos = m_view->mapFromScene(m->pos());
+                        double d = std::hypot(clickVpPos.x() - mVpPos.x(), clickVpPos.y() - mVpPos.y());
+                        if (d <= bestPxDist) {
+                            bestPxDist = d;
+                            hitMarker = m;
+                        }
+                    }
+                }
+
+                if (hitMarker && !(mouseEvent->modifiers() & Qt::ControlModifier) &&
+                    (m_workMode == WorkMode::Mark || m_workMode == WorkMode::AutoTwoPts)) {
+                    m_draggedMarker = hitMarker;
+                    m_draggedMarkerStartPos = hitMarker->pos();
+                    m_draggedMarkerGrabOffset = clickScenePos - hitMarker->pos();
+                    return true;
+                }
+                m_draggedMarker = nullptr;
+
+
+
+
+
+                if (!isCursorOverImage(mouseEvent->pos())) {
+                return true;
+                }
+                if ((mouseEvent->modifiers() & Qt::ControlModifier) || m_workMode == WorkMode::Pan) {
+                m_isPanning = true;
+                m_lastPanPos = mouseEvent->position();
+                m_view->viewport()->setCursor(Qt::ClosedHandCursor);
+                return true;
+                }
+                QPointF scenePos = m_view->mapToScene(mouseEvent->pos());
+                if (m_workMode == WorkMode::CalibrateDpi) {
+                if (!m_pixmapItem->contains(m_pixmapItem->mapFromScene(scenePos))) {
+                return true;
+                }
+                if (!m_hasFirstAnchor) {
+                m_hasFirstAnchor = true;
+                m_firstAnchorPos = scenePos;
+                if (!m_anchorPreviewItem) {
+                m_anchorPreviewItem = m_scene->addEllipse(-5, -5, 10, 10,
+                QPen(QColor("#0078D7"), 2),
+                QBrush(QColor(0, 120, 215, 90)));
+                m_anchorPreviewItem->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+                m_anchorPreviewItem->setZValue(1000);
+                }
+                m_anchorPreviewItem->setPos(scenePos);
+                m_anchorPreviewItem->setVisible(true);
+                setTopConsoleText("Калибровка DPI (2/2): теперь кликните конечную точку эталонного отрезка");
+                } else {
+                m_hasFirstAnchor = false;
+                if (m_anchorPreviewItem) m_anchorPreviewItem->setVisible(false);
+                double distPx = std::hypot(scenePos.x() - m_firstAnchorPos.x(),
+                scenePos.y() - m_firstAnchorPos.y());
+                if (distPx < 5.0) {
+                setTopConsoleText("Слишком маленькое расстояние между точками. Повторите калибровку.");
+                return true;
+                }
+                bool okLen = false;
+                double realMm = QInputDialog::getDouble(
+                this,
+                "Длина эталонного отрезка",
+                QString("Измеренная длина отрезка на снимке: %1 px.\nВведите реальную длину этого отрезка в миллиметрах:")
+                .arg(distPx, 0, 'f', 1),
+                10.0, 0.01, 10000.0, 2, &okLen
+                );
+                if (okLen && realMm > 0.0) {
+                double dpi = (distPx / realMm) * 25.4;
+                m_imageDpiX = dpi;
+                m_imageDpiY = dpi;
+                m_pxPerMmX = dpi / 25.4;
+                m_pxPerMmY = dpi / 25.4;
+                QString activeFile = m_currentOpenedFilePath.isEmpty() ? m_currentImagePath : m_currentOpenedFilePath;
+                updateBottomConsoleFileStatus(activeFile, m_currentImagePath, true);
+                setTopConsoleText(QString("DPI успешно откалиброван: %1 dpi (%2 px/мм)")
+                .arg(qRound(dpi))
+                .arg(m_pxPerMmX, 0, 'f', 2));
+                } else {
+                setTopConsoleText("Калибровка DPI отменена");
+                }
+                m_modeMarkAct->setChecked(true);
+                setWorkMode(WorkMode::Mark);
+                }
+                return true;
+                }
+                if (m_workMode == WorkMode::AutoTwoPts) {
+                    if (!m_pixmapItem->contains(m_pixmapItem->mapFromScene(scenePos))) {
+                        return true;
+                    }
+                    if (isPointInsideCompletedPart(scenePos)) {
+                        setTopConsoleText("На этом образце уже проставлены все метки");
+                        return true;
+                    }
+                    int incompleteAtClick = -1;
+                    for (int s = 0; s < m_samples.size(); ++s) {
+                        if (isSampleIncomplete(s) &&
+                            (m_samples[s].wingContour.containsPoint(scenePos, Qt::OddEvenFill) ||
+                             m_samples[s].probContour.containsPoint(scenePos, Qt::OddEvenFill))) {
+                            incompleteAtClick = s;
+                            break;
+                        }
+                    }
+                    if (incompleteAtClick != -1) {
+                        m_hoveredIncompleteSample = incompleteAtClick;
+                        m_autoModeSuppressed = true;
+                        if (m_modeAutoAct) m_modeAutoAct->setEnabled(false);
+                        if (m_modeMarkAct) m_modeMarkAct->setChecked(true);
+                        setWorkMode(WorkMode::Mark);
+                        addMarkerAt(scenePos);
+                        return true;
+                    }
+                    if (!m_hasFirstAnchor) {
+
+                        m_hasFirstAnchor = true;
+                        m_firstAnchorPos = scenePos;
+                        double r = m_markerRadius;
+                        if (!m_anchorPreviewItem) {
+                            m_anchorPreviewItem = m_scene->addEllipse(-r, -r, r * 2.0, r * 2.0,
+                                                                      QPen(m_markerSelectedColor, m_markerPenWidth),
+                                                                      QBrush(QColor(m_markerSelectedColor.red(),
+                                                                                    m_markerSelectedColor.green(),
+                                                                                    m_markerSelectedColor.blue(), 60)));
+                            m_anchorPreviewItem->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+                            m_anchorPreviewItem->setZValue(1000);
+                        } else {
+                            m_anchorPreviewItem->setRect(-r, -r, r * 2.0, r * 2.0);
+                            m_anchorPreviewItem->setPen(QPen(m_markerSelectedColor, m_markerPenWidth));
+                        }
+                        m_anchorPreviewItem->setPos(scenePos);
+                        m_anchorPreviewItem->setVisible(true);
+                        setTopConsoleText("Авторасстановка (2/2): теперь кликните 2-ю опорную точку — правый узел P2");
+                    } else {
+                        m_hasFirstAnchor = false;
+                        if (m_anchorPreviewItem) m_anchorPreviewItem->setVisible(false);
+                        autoPlaceFromTwoAnchors(m_firstAnchorPos, scenePos);
+                    }
+                    return true;
+                }
+                QGraphicsItem *clickedItem = m_scene->itemAt(scenePos, m_view->transform());
+                if (clickedItem == m_pixmapItem) {
+                    if (isPointInsideCompletedPart(scenePos)) {
+                        setTopConsoleText("На этом крыле/хоботке уже проставлены все метки");
+                        return true;
+                    }
+                    addMarkerAt(scenePos);
+                    return true;
+                }
+
+
+                }
+                }
+    if (event->type() == QEvent::MouseMove && m_draggedMarker) {
+        auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        QPoint vpPos = (watched == m_view)
+                ? m_view->viewport()->mapFrom(m_view, mouseEvent->pos())
+                : mouseEvent->pos();
+        QPointF newScenePos = m_view->mapToScene(vpPos) - m_draggedMarkerGrabOffset;
+        if (m_pixmapItem) {
+            QRectF bounds = m_pixmapItem->boundingRect();
+            newScenePos.setX(qBound(bounds.left(), newScenePos.x(), bounds.right()));
+            newScenePos.setY(qBound(bounds.top(), newScenePos.y(), bounds.bottom()));
+        }
+        m_draggedMarker->setPos(newScenePos);
+        return true;
+    }
+
+
+        if (event->type() == QEvent::MouseButtonRelease && m_draggedMarker) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+
+                if (m_draggedMarker->pos() != m_draggedMarkerStartPos) {
+                    QPointF movedPos = m_draggedMarker->pos();
+                    m_draggedMarker->setPos(m_draggedMarkerStartPos);
+                    pushUndoSnapshot(captureUndoSnapshot());
+                    m_draggedMarker->setPos(movedPos);
+
+                    setFileDirty(true);
+                    hideAnalysisTabs();
+                    if (m_batchMode == BatchMode::Merge) {
+                        syncCurrentPageToMergedData();
+                    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                        syncCurrentInnerPageToSeparateData();
+                    }
+                }
+
+                m_draggedMarker = nullptr;
+
+                sortSamplesSpatially();
+                rebuildMarkerNumbers();
+                updateSampleBadges();
+                runBackgroundAnalysis();
+                updateGroupListHighlights();
+                updateTopConsoleForSample(-1);
+                return true;
+            }
+        }
+        if (event->type() == QEvent::MouseMove && m_isSelectingRect) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            QPointF curScenePos = m_view->mapToScene(mouseEvent->pos());
+            QRectF selRect = QRectF(m_selectStartScenePos, curScenePos).normalized();
+            if (m_selectionRectItem) {
+                m_selectionRectItem->setRect(selRect);
+            }
+            m_selectedMarkers.clear();
+            for (MarkerItem *m : m_markers) {
+                bool inside = selRect.contains(m->pos());
+                m->setSelectedHighlight(inside);
+                if (inside) {
+                    m_selectedMarkers.append(m);
+                }
+            }
+            setTopConsoleText(QString("Выделено меток: %1 (ПКМ — удалить выделенные, Esc — отмена)")
+                              .arg(m_selectedMarkers.size()));
+            return true;
+        }
+        if (event->type() == QEvent::MouseMove && !m_isSelectingRect && !m_isPanning) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            QPointF scenePos = m_view->mapToScene(mouseEvent->pos());
+            updateHoverContext(scenePos);
+        }
+        if (event->type() == QEvent::MouseButtonRelease && m_isSelectingRect) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+                m_isSelectingRect = false;
+                applyCursorStyle(m_cursorStyle);
+                if (m_selectedMarkers.isEmpty() && m_selectionRectItem) {
+                    m_selectionRectItem->setVisible(false);
+                }
+                return true;
+            }
+        }
+        if (event->type() == QEvent::MouseMove && m_isPanning) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (!(mouseEvent->buttons() & Qt::LeftButton)) {
+                m_isPanning = false;
+                applyCursorStyle(m_cursorStyle);
+                return true;
+            }
+            bool ctrlOrPanActive = (mouseEvent->modifiers() & Qt::ControlModifier) || (m_workMode == WorkMode::Pan);
+            if (!ctrlOrPanActive) {
+                m_isPanning = false;
+                applyCursorStyle(m_cursorStyle);
+                updateSampleBadges();
+                return true;
+            }
+            QPoint vpPos = mouseEvent->pos();
+            bool insideViewport = m_view->viewport()->rect().contains(vpPos);
+            bool insideImage = insideViewport && isCursorOverImage(vpPos);
+            if (!insideViewport || !insideImage) {
+                m_lastPanPos = mouseEvent->position();
+                return true;
+            }
+            QPointF delta = mouseEvent->position() - m_lastPanPos;
+            m_lastPanPos = mouseEvent->position();
+            m_fitToWindow = false;
+            m_view->horizontalScrollBar()->setValue(
+                        m_view->horizontalScrollBar()->value() - qRound(delta.x()));
+            m_view->verticalScrollBar()->setValue(
+                        m_view->verticalScrollBar()->value() - qRound(delta.y()));
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonRelease && m_isPanning) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+                m_isPanning = false;
+                applyCursorStyle(m_cursorStyle);
+                updateSampleBadges();
+                return true;
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+
+QString MainWindow::validateSampleMarkers(int sampleIdx, int resIdx) const
+{
+    if (!m_lastAnalysis.valid || resIdx < 0 || resIdx >= m_lastAnalysis.fullGroups) {
+        return QString();
+    }
+
+    int wingReq = m_lastAnalysis.wingPointsCount;
+    bool hasProb = m_lastAnalysis.hasProboscis;
+    int step = wingReq + (hasProb ? 2 : 0);
+    int baseNum = sampleIdx * step;
+
+    // Вспомогательная функция перевода логических узлов (1..10) в глобальные номера меток образца
+    auto globalNumsForLandmarks = [&](const QVector<int> &landmarks) -> QString {
+        QStringList nums;
+        for (int lm : landmarks) {
+            int localSlot = -1;
+            if (wingReq == 3) {
+                if (lm == 5) localSlot = 0;
+                else if (lm == 6) localSlot = 1;
+                else if (lm == 7) localSlot = 2;
+            } else if (wingReq == 7) {
+                if (lm == 1) localSlot = 0;
+                else if (lm == 2) localSlot = 1;
+                else if (lm == 3) localSlot = 2;
+                else if (lm == 5) localSlot = 3;
+                else if (lm == 6) localSlot = 4;
+                else if (lm == 7) localSlot = 5;
+                else if (lm == 8) localSlot = 6;
+            } else {
+                if (lm >= 1 && lm <= 8) localSlot = lm - 1;
+            }
+            if (hasProb && (lm == 9 || lm == 10)) {
+                localSlot = wingReq + (lm - 9);
+            }
+            if (localSlot >= 0) {
+                nums << QString("№%1").arg(baseNum + localSlot + 1);
+            }
+        }
+        return nums.join(", ");
+    };
+
+    // 1. Проверка кубитального индекса Ci [0.71 .. 18.94]
+    double ci = m_lastAnalysis.ciVals[resIdx];
+    if (ci < 0.71) {
+        return QString("Ошибка расстановки меток: вычисленное значение кубитального индекса Ci = %1 меньше минимального значения первого класса (0.71). Проверьте расположение меток: %2")
+                .arg(ci, 0, 'f', 3)
+                .arg(globalNumsForLandmarks({5, 6, 7}));
+    }
+    if (ci > 18.94) {
+        return QString("Ошибка расстановки меток: вычисленное значение кубитального индекса Ci = %1 больше максимального значения сорокового класса (18.94). Проверьте расположение меток: %2")
+                .arg(ci, 0, 'f', 3)
+                .arg(globalNumsForLandmarks({5, 6, 7}));
+    }
+
+    // 2. Проверка дискоидального смещения DsA [-21.29 .. 17.28]
+    if (m_lastAnalysis.canCalcDsa) {
+        double dsa = m_lastAnalysis.dsaVals[resIdx];
+        if (dsa < -21.29) {
+            return QString("Ошибка расстановки меток: вычисленное значение дискоидального смещения DsA = %1° меньше минимального значения первого класса (-21.29°). Проверьте расположение меток: %2")
+                    .arg(dsa, 0, 'f', 2)
+                    .arg(globalNumsForLandmarks({1, 2, 3, 8}));
+        }
+        if (dsa > 17.28) {
+            return QString("Ошибка расстановки меток: вычисленное значение дискоидального смещения DsA = %1° больше максимального значения сорокового класса (17.28°). Проверьте расположение меток: %2")
+                    .arg(dsa, 0, 'f', 2)
+                    .arg(globalNumsForLandmarks({1, 2, 3, 8}));
+        }
+    }
+
+    // 3. Проверка гантельного индекса Hi [0.523 .. 1.537]
+    if (m_lastAnalysis.canCalcHi) {
+        double hi = m_lastAnalysis.hiVals[resIdx];
+        if (hi < 0.523) {
+            return QString("Ошибка расстановки меток: вычисленное значение гантельного индекса Hi = %1 меньше минимального значения первого класса (0.523). Проверьте расположение меток: %2")
+                    .arg(hi, 0, 'f', 3)
+                    .arg(globalNumsForLandmarks({3, 4, 6, 7}));
+        }
+        if (hi > 1.537) {
+            return QString("Ошибка расстановки меток: вычисленное значение гантельного индекса Hi = %1 больше максимального значения сорокового класса (1.537). Проверьте расположение меток: %2")
+                    .arg(hi, 0, 'f', 3)
+                    .arg(globalNumsForLandmarks({3, 4, 6, 7}));
+        }
+    }
+
+    // 4. Проверка длины хоботка Dh [5.0 .. 8.0 мм] (только когда DPI задан и длина в мм)
+    if (m_lastAnalysis.hasProboscis && m_lastAnalysis.probInMm) {
+        double dh = m_lastAnalysis.probVals[resIdx];
+        if (dh < 5.0) {
+            return QString("Ошибка расстановки меток: вычисленное значение длины хоботка Dh = %1 мм менее пяти миллиметров. Проверьте расположение меток: %2")
+                    .arg(dh, 0, 'f', 2)
+                    .arg(globalNumsForLandmarks({9, 10}));
+        }
+        if (dh > 8.0) {
+            return QString("Ошибка расстановки меток: вычисленное значение длины хоботка Dh = %1 мм более восьми миллиметров. Проверьте расположение меток: %2")
+                    .arg(dh, 0, 'f', 2)
+                    .arg(globalNumsForLandmarks({9, 10}));
+        }
+    }
+
+    return QString();
+}
+
+void MainWindow::addMarkerAt(const QPointF &scenePos)
+{
+    pushUndoSnapshot(captureUndoSnapshot());
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+    int targetSample = -1;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        if (isSampleIncomplete(s) &&
+                (m_samples[s].wingContour.containsPoint(scenePos, Qt::OddEvenFill) ||
+                 m_samples[s].probContour.containsPoint(scenePos, Qt::OddEvenFill))) {
+            targetSample = s;
+            break;
+        }
+    }
+    if (targetSample == -1) {for (int s = 0; s < m_samples.size(); ++s) {
+            if (isSampleIncomplete(s) || m_samples[s].activeWingCount() == 0) {
+                targetSample = s;
+                break;
+            }
+        }
+    }
+    if (targetSample == -1) {
+        SampleGroup newGrp;
+        ensureSampleSlots(newGrp);
+        m_samples.append(newGrp);
+        targetSample = m_samples.size() - 1;
+    }
+    SampleGroup &grp = m_samples[targetSample];
+    ensureSampleSlots(grp);
+    bool placeIntoWing = true;
+    int slotIdx = findBestMissingSlot(targetSample, scenePos, placeIntoWing);
+    if (slotIdx < 0) {
+        placeIntoWing = true;
+        slotIdx = 0;
+    }
+    auto *marker = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+    marker->setPos(scenePos);
+    m_scene->addItem(marker);
+    if (placeIntoWing && slotIdx < grp.wingMarkers.size()) {
+        grp.wingMarkers[slotIdx] = marker;
+    } else if (!placeIntoWing && slotIdx < grp.probMarkers.size()) {
+        grp.probMarkers[slotIdx] = marker;
+    }
+    sortSamplesSpatially();
+    rebuildMarkerNumbers();
+    updateGroupList();
+    int placedNum = m_markers.indexOf(marker) + 1;
+    setTopConsoleText(QString("Добавлена метка №%1 (X: %2, Y: %3)")
+                      .arg(placedNum)
+                      .arg(qRound(scenePos.x()))
+                      .arg(qRound(scenePos.y())));
+    if (m_view && m_view->viewport()) {
+        QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+        if (m_view->viewport()->rect().contains(vpPos)) {
+            updateHoverContext(m_view->mapToScene(vpPos));
+        }
+    }
+    setFileDirty(true);
+    hideAnalysisTabs();
+    if (m_batchMode == BatchMode::Merge) {
+        syncCurrentPageToMergedData();
+    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+        syncCurrentInnerPageToSeparateData();
+    }
+
+    if (m_pendingDpiEstimateMode > 0 && m_imageDpiX <= 0.0) {
+
+
+        estimateDpiFromFirstWing(m_pendingDpiEstimateMode == 1);
+    }
+    updateTopConsoleForSample(-1);
+
+}
+void MainWindow::removeMarker(MarkerItem *marker)
+{
+    if (!marker) return;
+    UndoSnapshot beforeRemove = captureUndoSnapshot();
+    for (int s = 0; s < m_samples.size(); ++s) {
+        SampleGroup &grp = m_samples[s];
+        int wIdx = grp.wingMarkers.indexOf(marker);
+        if (wIdx != -1) {
+            if (s < m_wingBadges.size() && m_wingBadges[s]) {
+                grp.lastWingBadgePos = m_wingBadges[s]->pos() - QPointF(m_wingBadgeOffsetX, m_wingBadgeOffsetY);
+                grp.hasLastWingPos = true;
+            }
+            grp.wingMarkers[wIdx] = nullptr;
+            m_scene->removeItem(marker);
+            delete marker;
+            if (grp.isEmpty()) {
+                m_samples.removeAt(s);
+            }
+            rebuildMarkerNumbers();
+            updateGroupList();
+            setFileDirty(true);
+            hideAnalysisTabs();
+
+            if (m_batchMode == BatchMode::Merge) {
+                syncCurrentPageToMergedData();
+            } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                syncCurrentInnerPageToSeparateData();
+            }
+
+            setTopConsoleText("Метка крыла удалена");
+
+
+            if (m_markers.isEmpty() && m_pixmapItem && m_workMode == WorkMode::Mark) {
+                updateTopConsoleIdleStatus();
+            }
+            if (m_view && m_view->viewport()) {
+                QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+                if (m_view->viewport()->rect().contains(vpPos)) {
+                    updateHoverContext(m_view->mapToScene(vpPos));
+                }
+            }
+            updateTopConsoleForSample(-1);
+            pushUndoSnapshot(beforeRemove);
+
+            return;
+        }
+        int pIdx = grp.probMarkers.indexOf(marker);
+        if (pIdx != -1) {
+            grp.probMarkers[pIdx] = nullptr;
+            m_scene->removeItem(marker);
+            delete marker;
+            if (grp.isEmpty()) {
+                m_samples.removeAt(s);
+            }
+            rebuildMarkerNumbers();
+            updateGroupList();
+            setFileDirty(true);
+            hideAnalysisTabs();
+
+            if (m_batchMode == BatchMode::Merge) {
+                syncCurrentPageToMergedData();
+            } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                syncCurrentInnerPageToSeparateData();
+            }
+            setTopConsoleText("Метка хоботка удалена");
+
+
+            if (m_markers.isEmpty() && m_pixmapItem && m_workMode == WorkMode::Mark) {
+                updateTopConsoleIdleStatus();
+            }
+            if (m_view && m_view->viewport()) {
+                QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+                if (m_view->viewport()->rect().contains(vpPos)) {
+                    updateHoverContext(m_view->mapToScene(vpPos));
+                }
+            }
+            updateTopConsoleForSample(-1);
+            pushUndoSnapshot(beforeRemove);
+
+
+            return;
+        }
+    }
+    updateTopConsoleForSample(-1);
+
+}
+void MainWindow::clearMarkerSelection()
+{
+    for (MarkerItem *m : m_selectedMarkers) {
+        if (m) {
+            m->setSelectedHighlight(false);
+        }
+    }
+    m_selectedMarkers.clear();
+    if (m_selectionRectItem) {
+        m_selectionRectItem->setVisible(false);
+    }
+}
+void MainWindow::removeSelectedMarkers()
+{
+    bool anchorRemoved = false;
+    if (m_hasFirstAnchor && m_anchorPreviewItem && m_anchorPreviewItem->isVisible() && m_selectionRectItem) {
+        if (m_selectionRectItem->rect().contains(m_anchorPreviewItem->pos())) {
+            m_hasFirstAnchor = false;
+            m_anchorPreviewItem->setVisible(false);
+            anchorRemoved = true;
+        }
+    }
+    if (m_selectedMarkers.isEmpty() && !anchorRemoved) return;
+    if (!m_selectedMarkers.isEmpty()) {
+            pushUndoSnapshot(captureUndoSnapshot());
+        }
+    int removedCount = 0;
+    for (MarkerItem *marker : m_selectedMarkers) {
+        if (!marker) continue;
+        for (int s = 0; s < m_samples.size(); ++s) {
+            SampleGroup &grp = m_samples[s];
+            int wIdx = grp.wingMarkers.indexOf(marker);
+            if (wIdx != -1) {
+                if (s < m_wingBadges.size() && m_wingBadges[s]) {
+                    grp.lastWingBadgePos = m_wingBadges[s]->pos() - QPointF(m_wingBadgeOffsetX, m_wingBadgeOffsetY);
+                    grp.hasLastWingPos = true;
+                }
+                grp.wingMarkers[wIdx] = nullptr;
+                m_scene->removeItem(marker);
+                delete marker;
+                removedCount++;
+                break;
+            }
+            int pIdx = grp.probMarkers.indexOf(marker);
+            if (pIdx != -1) {
+                grp.probMarkers[pIdx] = nullptr;
+                m_scene->removeItem(marker);
+                delete marker;
+                removedCount++;
+                break;
+            }
+        }
+    }
+    for (int s = m_samples.size() - 1; s >= 0; --s) {
+        if (m_samples[s].isEmpty()) {
+            m_samples.removeAt(s);
+        }
+    }
+    m_selectedMarkers.clear();
+    if (m_selectionRectItem) m_selectionRectItem->setVisible(false);
+    rebuildMarkerNumbers();
+    updateGroupList();
+    setFileDirty(true);
+    hideAnalysisTabs();
+    if (m_batchMode == BatchMode::Merge) {
+        syncCurrentPageToMergedData();
+    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+        syncCurrentInnerPageToSeparateData();
+    }
+
+    if (anchorRemoved && removedCount == 0) {
+
+
+        setTopConsoleText("Авторасстановка (1/2): опорная точка P1 удалена. Кликните левый узел P1");
+    } else {
+        setTopConsoleText(QString("Удалено меток: %1%2 (осталось: %3)")
+                          .arg(removedCount)
+                          .arg(anchorRemoved ? " + опорная точка P1" : "")
+                          .arg(m_markers.size()));
+    }
+    if (m_view && m_view->viewport()) {
+        QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+        if (m_view->viewport()->rect().contains(vpPos)) {
+            updateHoverContext(m_view->mapToScene(vpPos));
+        }
+    }
+    updateTopConsoleForSample(-1);
+
+}
+void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &rawP2)
+{
+    if (!m_pixmapItem) return;
+    int schemeIdx = m_schemeCombo->currentIndex();
+    if (schemeIdx == 0 || schemeIdx == 1) {
+        setWorkMode(WorkMode::Mark);
+        return;
+    }
+    QVector<QPointF> predictedP = predictWingFromTwoAnchors(rawP1, rawP2);
+    if (predictedP.size() < 8) {
+        setTopConsoleText("Слишком маленькое расстояние между P1 и P2");
+        return;
+    }
+    pushUndoSnapshot(captureUndoSnapshot());
+    QPointF v12 = predictedP[1] - predictedP[0];
+    double len12 = std::hypot(v12.x(), v12.y());
+    double angleDeg = qRadiansToDegrees(std::atan2(v12.y(), v12.x()));
+    QPointF ey(-v12.y() / len12, v12.x() / len12);
+    bool needProboscis = (schemeIdx == 1 || schemeIdx == 3 || schemeIdx == 5);
+    QPointF probStart = predictedP[0] + ey * (len12 * 1.15);
+    QPointF probEnd   = predictedP[1] + ey * (len12 * 1.15);
+    int probPixels = 0;
+    if (needProboscis) {
+        double padLeft = len12 * 0.90;
+        double padRight = len12 * 0.45;
+        double padTop = len12 * 0.25;
+        double padBottom = len12 * 1.85;
+        int w = qRound(padLeft + len12 + padRight);
+        int h = qRound(padTop + padBottom);
+        QTransform localToScene;
+        localToScene.translate(predictedP[0].x(), predictedP[0].y());
+        localToScene.rotate(angleDeg);
+        localToScene.translate(-padLeft, -padTop);
+        bool inv = false;
+        QTransform sceneToLocal = localToScene.inverted(&inv);
+        if (inv) {
+            findProboscisTips(localToScene, sceneToLocal, w, h, padTop, len12, probStart, probEnd, probPixels);
+        }
+    }
+    QVector <QPointF>wingPoints;
+    switch (schemeIdx) {
+    case 2:
+    case 3:
+        wingPoints << predictedP[0] << predictedP[1] << predictedP[2]
+                      << predictedP[4] << predictedP[5] << predictedP[6] << predictedP[7];
+        break;
+    default:
+        wingPoints = predictedP;
+        break;
+    }
+    int refillSampleIdx = -1;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        if (m_samples[s].activeWingCount() == 0 && m_samples[s].activeProbCount() > 0) {
+            refillSampleIdx = s;
+            break;
+        }
+    }
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+    if (refillSampleIdx != -1) {
+        SampleGroup &grp = m_samples[refillSampleIdx];
+        ensureSampleSlots(grp);
+        for (int i = 0; i < wingPoints.size() && i < grp.wingMarkers.size(); ++i) {
+            auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+            m->setPos(wingPoints[i]);
+            m_scene->addItem(m);
+            grp.wingMarkers[i] = m;
+        }
+        grp.hasLastWingPos = false;
+        setWorkMode(m_workMode);
+        rebuildMarkerNumbers();
+        updateGroupList();
+        setFileDirty(true);
+        hideAnalysisTabs();
+        if (m_batchMode == BatchMode::Merge) {
+            syncCurrentPageToMergedData();
+        } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+            syncCurrentInnerPageToSeparateData();
+        }
+        setTopConsoleText(QString("Метки крыла образца №%1 восстановлены (метки хоботка сохранены без дублирования).")
+                          .arg(refillSampleIdx + 1));
+        return;
+    }
+    SampleGroup newGrp;
+    ensureSampleSlots(newGrp);
+    for (int i = 0; i < wingPoints.size() && i < newGrp.wingMarkers.size(); ++i) {
+        auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+        m->setPos(wingPoints[i]);
+        m_scene->addItem(m);
+        newGrp.wingMarkers[i] = m;
+    }
+    if (needProboscis && newGrp.probMarkers.size() == 2) {
+        QPointF probPts[2] = { probStart, probEnd };
+        for (int j = 0; j < 2; ++j) {
+            auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+            m->setPos(probPts[j]);
+            m_scene->addItem(m);
+            newGrp.probMarkers[j] = m;
+        }
+    }
+    m_samples.append(newGrp);
+    setWorkMode(m_workMode);
+    sortSamplesSpatially();
+    rebuildMarkerNumbers();
+    updateGroupList();
+    setFileDirty(true);
+    hideAnalysisTabs();
+    if (m_batchMode == BatchMode::Merge) {
+        syncCurrentPageToMergedData();
+    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+        syncCurrentInnerPageToSeparateData();
+    }
+    int totalPlaced = wingPoints.size() + (needProboscis ? 2 : 0);
+
+
+
+    QString probInfo = needProboscis ? QString(" | хоботок: %1 px").arg(probPixels) : "";
+    setTopConsoleText(QString("Расставлено меток: %1 (угол крыла: %2°%3). Кликните P1 для следующего образца.")
+                      .arg(totalPlaced)
+                      .arg(angleDeg, 0, 'f', 1)
+                      .arg(probInfo));
+    if (m_pendingDpiEstimateMode > 0 && m_imageDpiX <= 0.0) {
+        estimateDpiFromFirstWing(m_pendingDpiEstimateMode == 1);
+    }
+    updateTopConsoleForSample(-1);
+
+}
+bool MainWindow::findProboscisTips(const QTransform &localToScene, const QTransform &sceneToLocal,
+                                   int w, int h, double padTop, double len12,
+                                   QPointF &outStart, QPointF &outEnd, int &outPixels)
+{
+    outPixels = 0;
+    if (!m_pixmapItem || w < 30 || h < 30) return false;
+
+    QImage alignedColor(w, h, QImage::Format_RGB32);
+    alignedColor.fill(Qt::white);
+    {
+        QPainter colorPainter(&alignedColor);
+        colorPainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        colorPainter.setTransform(sceneToLocal);
+        colorPainter.drawPixmap(0, 0, m_pixmapItem->pixmap());
+    }
+
+    int searchYStart = qBound(0, qRound(padTop + len12 * 0.65), h - 1);
+    int searchYEnd   = h - 1;
+    int subW = w;
+    int subH = searchYEnd - searchYStart + 1;
+    if (subW <= 20 || subH <= 20) return false;
+
+    double bgR = 0.0, bgG = 0.0, bgB = 0.0;
+    int bgSamples = 0;
+    int bandH = qMin(subH, qMax(6, subH / 8));
+    for (int sy = 0; sy < bandH; ++sy) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(alignedColor.constScanLine(searchYStart + sy));
+        for (int sx = 0; sx < subW; sx += 2) {
+            QRgb px = line[sx];
+            bgR += qRed(px);
+            bgG += qGreen(px);
+            bgB += qBlue(px);
+            bgSamples++;
+        }
+    }
+    if (bgSamples > 0) {
+        bgR /= bgSamples;
+        bgG /= bgSamples;
+        bgB /= bgSamples;
+    } else {
+        bgR = bgG = bgB = 240.0;
+    }
+
+    QVector<double> darkMap(subW * subH, 0.0);
+    QVector<double> colorMap(subW * subH, 0.0);
+    QVector<uchar> mask(subW * subH, 0);
+
+    for (int sy = 0; sy < subH; ++sy) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(alignedColor.constScanLine(searchYStart + sy));
+        for (int sx = 0; sx < subW; ++sx) {
+            QRgb px = line[sx];
+            double r = qRed(px);
+            double g = qGreen(px);
+            double b = qBlue(px);
+
+            double darkDiff = qMax(0.0, ((bgR + bgG + bgB) - (r + g + b)) / 3.0);
+            double warmDiff = qMax(0.0, (r - b) - (bgR - bgB));
+
+            darkMap[sy * subW + sx] = darkDiff;
+            colorMap[sy * subW + sx] = darkDiff + warmDiff * 1.2;
+
+            if (darkDiff > 68.0) {
+                mask[sy * subW + sx] = 1;
+            }
+        }
+    }
+
+    QVector<uchar> cleanMask(subW * subH, 0);
+    for (int sy = 1; sy < subH - 1; ++sy) {
+        for (int sx = 1; sx < subW - 1; ++sx) {
+            if (!mask[sy * subW + sx]) continue;
+            int cnt = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    cnt += mask[(sy + dy) * subW + (sx + dx)];
+                }
+            }
+            if (cnt >= 5) {
+                cleanMask[sy * subW + sx] = 1;
+            }
+        }
+    }
+
+    QVector<int> visited(subW * subH, 0);
+    QVector<QPoint> bestComp;
+    QVector<QPoint> queue;
+
+    for (int sy = 1; sy < subH - 1; ++sy) {
+        for (int sx = 1; sx < subW - 1; ++sx) {
+            int idx = sy * subW + sx;
+            if (!cleanMask[idx] || visited[idx]) continue;
+
+            queue.clear();
+            QVector<QPoint> comp;
+            queue.append(QPoint(sx, sy));
+            visited[idx] = 1;
+
+            int head = 0;
+            while (head < queue.size()) {
+                QPoint p = queue[head++];
+                comp.append(p);
+
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int nx = p.x() + dx;
+                        int ny = p.y() + dy;
+                        if (nx >= 0 && nx < subW && ny >= 0 && ny < subH) {
+                            int nIdx = ny * subW + nx;
+                            if (cleanMask[nIdx] && !visited[nIdx]) {
+                                visited[nIdx] = 1;
+                                queue.append(QPoint(nx, ny));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (comp.size() > bestComp.size()) {
+                bestComp = comp;
+            }
+        }
+    }
+
+    outPixels = bestComp.size();
+    if (bestComp.size() < 40) return false;
+
+    double sumW = 0.0, meanX = 0.0, meanY = 0.0;
+    for (const QPoint &p : bestComp) {
+        double gx = p.x();
+        double gy = searchYStart + p.y();
+        double weight = qMax(1.0, colorMap[p.y() * subW + p.x()]);
+        sumW += weight;
+        meanX += gx * weight;
+        meanY += gy * weight;
+    }
+    meanX /= sumW;
+    meanY /= sumW;
+
+    double cxx = 0.0, cyy = 0.0, cxy = 0.0;
+    for (const QPoint &p : bestComp) {
+        double gx = p.x() - meanX;
+        double gy = (searchYStart + p.y()) - meanY;
+        double weight = qMax(1.0, colorMap[p.y() * subW + p.x()]);
+        cxx += weight * gx * gx;
+        cyy += weight * gy * gy;
+        cxy += weight * gx * gy;
+    }
+
+    double axisAngle = 0.5 * std::atan2(2.0 * cxy, cxx - cyy);
+    QPointF axisDir(std::cos(axisAngle), std::sin(axisAngle));
+    if (axisDir.x() < 0.0) {
+        axisDir = -axisDir;
+    }
+    QPointF axisNorm(-axisDir.y(), axisDir.x());
+
+    double minProj = 1e9, maxProj = -1e9;
+    for (const QPoint &p : bestComp) {
+        double gx = p.x() - meanX;
+        double gy = (searchYStart + p.y()) - meanY;
+        double proj = gx * axisDir.x() + gy * axisDir.y();
+        if (proj < minProj) minProj = proj;
+        if (proj > maxProj) maxProj = proj;
+    }
+
+    double span = maxProj - minProj;
+    double tipBand = qBound(4.0, span * 0.03, 14.0);
+
+    double leftPerpSum = 0.0, leftW = 0.0;
+    double rightPerpSum = 0.0, rightW = 0.0;
+
+    for (const QPoint &p : bestComp) {
+        double gx = p.x() - meanX;
+        double gy = (searchYStart + p.y()) - meanY;
+        double proj = gx * axisDir.x() + gy * axisDir.y();
+        double perp = gx * axisNorm.x() + gy * axisNorm.y();
+
+        if (proj <= minProj + tipBand) {
+            double wTip = 1.0 / (1.0 + (proj - minProj));
+            leftPerpSum += perp * wTip;
+            leftW += wTip;
+        }
+        if (proj >= maxProj - tipBand) {
+            double wTip = 1.0 / (1.0 + (maxProj - proj));
+            rightPerpSum += perp * wTip;
+            rightW += wTip;
+        }
+    }
+
+    double leftPerp = (leftW > 0.0) ? (leftPerpSum / leftW) : 0.0;
+    double rightPerp = (rightW > 0.0) ? (rightPerpSum / rightW) : 0.0;
+
+    QPointF locProbLeft  = QPointF(meanX, meanY) + axisDir * minProj + axisNorm * leftPerp;
+    QPointF locProbRight = QPointF(meanX, meanY) + axisDir * maxProj + axisNorm * rightPerp;
+
+    QPointF curCenter = locProbLeft;
+    int missStreak = 0;
+    int maxStepsLeft = qRound(span * 1.15);
+    for (int s = 1; s <= maxStepsLeft; ++s) {
+        QPointF probe = curCenter - axisDir;
+        double sumOffW = 0.0;
+        double weightedOff = 0.0;
+        int hitCount = 0;
+
+        for (int off = -7; off <= 7; ++off) {
+            QPointF p = probe + axisNorm * off;
+            int ix = qRound(p.x());
+            int iy = qRound(p.y()) - searchYStart;
+            if (ix >= 0 && ix < subW && iy >= 0 && iy < subH) {
+                double sc = colorMap[iy * subW + ix];
+                if (sc > 11.0) {
+                    weightedOff += off * sc;
+                    sumOffW += sc;
+                    hitCount++;
+                }
+            }
+        }
+
+        if (hitCount >= 2 && sumOffW > 0.0) {
+            missStreak = 0;
+            curCenter = probe + axisNorm * (weightedOff / sumOffW);
+            locProbLeft = curCenter;
+        } else {
+            missStreak++;
+            if (missStreak >= 4) break;
+        }
+    }
+
+    outStart = localToScene.map(locProbLeft);
+    outEnd   = localToScene.map(locProbRight);
+    return true;
+}
+
+QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &rawP1, const QPointF &rawP2)
+{
+    QVector<QPointF> emptyResult;
+    if (!m_pixmapItem) return emptyResult;
+
+    QPointF rawVec12 = rawP2 - rawP1;
+    double rawLen12 = std::hypot(rawVec12.x(), rawVec12.y());
+    if (rawLen12 < 15.0) return emptyResult;
+
+    double angleDeg = qRadiansToDegrees(std::atan2(rawVec12.y(), rawVec12.x()));
+
+    double padLeft = rawLen12 * 0.90;
+    double padRight = rawLen12 * 0.45;
+    double padTop = rawLen12 * 0.25;
+    double padBottom = rawLen12 * 1.85;
+
+    int w = qRound(padLeft + rawLen12 + padRight);
+    int h = qRound(padTop + padBottom);
+    if (w < 30 || h < 30) return emptyResult;
+
+    QTransform localToScene;
+    localToScene.translate(rawP1.x(), rawP1.y());
+    localToScene.rotate(angleDeg);
+    localToScene.translate(-padLeft, -padTop);
+
+    bool invertible = false;
+    QTransform sceneToLocal = localToScene.inverted(&invertible);
+    if (!invertible) return emptyResult;
+
+    QImage alignedCrop(w, h, QImage::Format_Grayscale8);
+    alignedCrop.fill(255);
+    {
+        QPainter painter(&alignedCrop);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.setTransform(sceneToLocal);
+        painter.drawPixmap(0, 0, m_pixmapItem->pixmap());
+    }
+
+    QVector<double> integral((w + 1) * (h + 1), 0.0);
+    for (int y = 0; y < h; ++y) {
+        const uchar *line = alignedCrop.constScanLine(y);
+        double rowSum = 0.0;
+        for (int x = 0; x < w; ++x) {
+            rowSum += (255.0 - line[x]);
+            integral[(y + 1) * (w + 1) + (x + 1)] = integral[y * (w + 1) + (x + 1)] + rowSum;
+        }
+    }
+
+    auto boxMean = [&](int x, int y, int r) -> double {
+        int x1 = qMax(0, x - r);
+        int x2 = qMin(w - 1, x + r);
+        int y1 = qMax(0, y - r);
+        int y2 = qMin(h - 1, y + r);
+        double area = static_cast<double>((x2 - x1 + 1) * (y2 - y1 + 1));
+        double sum = integral[(y2 + 1) * (w + 1) + (x2 + 1)]
+                - integral[y1 * (w + 1) + (x2 + 1)]
+                - integral[(y2 + 1) * (w + 1) + x1]
+                + integral[y1 * (w + 1) + x1];
+        return sum / area;
+    };
+    int rSmall = qBound(1, qRound(rawLen12 * 0.005), 8);
+    int rLarge = qBound(5, qRound(rawLen12 * 0.042), 55);
+    QVector<double>  veinMap(w * h, 0.0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            double v = boxMean(x, y, rSmall) - boxMean(x, y, rLarge);
+            veinMap[y * w + x] = (v > 4.0) ? v : 0.0;
+        }
+    }
+    QVector<double> ix2(w * h, 0.0), iy2(w * h, 0.0), ixy(w * h, 0.0);
+    for (int y = 1; y < h - 1; ++y) {
+        for (int x = 1; x < w - 1; ++x) {
+            double gx = (veinMap[y * w + (x + 1)] - veinMap[y * w + (x - 1)]) * 0.5;
+            double gy = (veinMap[(y + 1) * w + x] - veinMap[(y - 1) * w + x]) * 0.5;
+            int idx = y * w + x;
+            ix2[idx] = gx * gx;
+            iy2[idx] = gy * gy;
+            ixy[idx] = gx * gy;
+        }
+    }
+    QVector <double> junctionMap(w * h, 0.0);
+    int win = qBound(2, qRound(rawLen12 * 0.010), 12);
+    for (int y = win + 1; y < h - win - 1; ++y) {
+        for (int x = win + 1; x < w - win - 1; ++x) {
+            double vCenter = veinMap[y * w + x];
+            if (vCenter <= 0.0) continue;
+            double sxx = 0.0, syy = 0.0, sxy = 0.0;
+            for (int dy = -win; dy <= win; ++dy) {
+                for (int dx = -win; dx <= win; ++dx) {
+                    int idx = (y + dy) * w + (x + dx);
+                    sxx += ix2[idx];
+                    syy += iy2[idx];
+                    sxy += ixy[idx];
+                }
+            }
+            double det = sxx * syy - sxy * sxy;
+            double trace = sxx + syy;
+            double r = det - 0.045 * trace * trace;
+            if (r > 0.0) {
+                junctionMap[y * w + x] = std::sqrt(r) * vCenter;
+            }
+        }
+    }
+    QVector <QPointF> occupiedLocal;
+    auto snapLocal = [&](const QPointF &estLocal, double radiusFactor, double minSepFactor = 0.025) -> QPointF {
+        int cx = qRound(estLocal.x());
+        int cy = qRound(estLocal.y());
+        int searchR = qBound(5, qRound(rawLen12 * radiusFactor), qMax(28, qRound(rawLen12 * 0.075)));
+        double minSep = rawLen12 * minSepFactor;
+        int x1 = qMax(1, cx - searchR);
+        int x2 = qMin(w - 2, cx + searchR);
+        int y1 = qMax(1, cy - searchR);
+        int y2 = qMin(h - 2, cy + searchR);
+        double bestScore = 0.0;
+        int bestX = cx, bestY = cy;
+        for (int y = y1; y <= y2; ++y) {
+            for (int x = x1; x <= x2; ++x) {
+                double distSq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (distSq > searchR * searchR) continue;
+                double jVal = junctionMap[y * w + x];
+                if (jVal <= 0.0) continue;
+                bool tooClose = false;
+                for (const QPointF &occ : occupiedLocal) {
+                    if (std::hypot(occ.x() - x, occ.y() - y) < minSep) {
+                        tooClose = true;
+                        break;
+                    }
+                }
+                if (tooClose) continue;
+                double prox = std::exp(-distSq / (2.0 * searchR * searchR * 0.40));
+                double score = jVal * prox;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+        if (bestScore > 0.0) {
+            double sw = 0.0, sx = 0.0, sy = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = bestX + dx;
+                    int ny = bestY + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        double val = junctionMap[ny * w + nx];
+                        sw += val;
+                        sx += nx * val;
+                        sy += ny * val;
+                    }
+                }
+            }
+            if (sw > 1e-6) {
+                return QPointF(sx / sw, sy / sw);
+            }
+        }
+        return estLocal;
+    };
+    QPointF initLocP1(padLeft, padTop);
+    QPointF initLocP2(padLeft + rawLen12, padTop);
+    QPointF locP1 = snapLocal(initLocP1, 0.015, 0.05);
+    occupiedLocal.append(locP1);
+    QPointF locP2 = snapLocal(initLocP2, 0.010, 0.05);
+    occupiedLocal.append(locP2);
+    QPointF v12 = locP2 - locP1;
+    double len12 = std::hypot(v12.x(), v12.y());
+    QPointF ex(v12.x() / len12, v12.y() / len12);
+    QPointF ey(-ex.y(), ex.x());
+    const double uRef[8] = { 0.0000, 1.0000, 0.4155, 0.3400, 0.4165, 0.5615, 0.6475, 0.4850 };
+    const double vRef[8] = { 0.0000, 0.0000, 0.0725, 0.0850, 0.2585, 0.3285, 0.3125, 0.5450 };
+    auto rawLocalPoint = [&](int idx) -> QPointF {
+        return locP1 + ex * (len12 * uRef[idx]) + ey * (len12 * vRef[idx]);
+    };
+    auto scoreThreeWayJunction = [&](const QPointF &pt, const QVector<double> &rayAnglesRad, double rayLen) -> double {
+        double totalBranchStrength = 0.0;
+        int steps = qMax(5, qRound(rayLen));
+        for (double ang : rayAnglesRad) {
+            double dx = std::cos(ang);
+            double dy = std::sin(ang);
+            double raySum = 0.0;
+            int validSteps = 0;
+            for (int s = 3; s <= steps; ++s) {
+                int sx = qRound(pt.x() + dx * s);
+                int sy = qRound(pt.y() + dy * s);
+                if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) {
+                    double v0 = veinMap[sy * w + sx];
+                    double v1 = veinMap[(sy + qRound(dx)) * w + (sx - qRound(dy))];
+                    double v2 = veinMap[(sy - qRound(dx)) * w + (sx + qRound(dy))];
+                    raySum += qMax(v0, qMax(v1, v2));
+                    validSteps++;
+                }
+            }
+            if (validSteps > 0) {
+                totalBranchStrength += (raySum / validSteps);
+            }
+        }
+        return totalBranchStrength / qMax(1, rayAnglesRad.size());
+    };
+    QVector <QPointF>locPredicted(8);
+    locPredicted[0] = locP1;
+    locPredicted[1] = locP2;
+    QPointF estP3 = rawLocalPoint(2);
+    {
+        int cx = qRound(estP3.x());
+        int cy = qRound(estP3.y());
+        int searchR = qBound(8, qRound(len12 * 0.055), qMax(32, qRound(len12 * 0.075)));
+        double rayLen = qBound(10.0, len12 * 0.065, qMax(30.0, len12 * 0.085));
+        QVector<double> p3Branches = {
+            qDegreesToRadians(-155.0),
+            qDegreesToRadians(5.0),
+            qDegreesToRadians(62.0)
+        };
+        int x1 = qMax(2, cx - searchR);
+        int x2 = qMin(w - 3, cx + searchR);
+        int y1 = qMax(2, cy - searchR);
+        int y2 = qMin(h - 3, cy + searchR);
+        double bestScore = 0.0;
+        int bestX = cx, bestY = cy;
+        for (int y = y1; y <= y2; ++y) {
+            for (int x = x1; x <= x2; ++x) {
+                double distSq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (distSq > searchR * searchR) continue;
+                double vCenter = veinMap[y * w + x];
+                if (vCenter <= 0.0) continue;
+                double branchScore = scoreThreeWayJunction(QPointF(x, y), p3Branches, rayLen);
+                double jVal = junctionMap[y * w + x];
+                double prox = std::exp(-distSq / (2.0 * searchR * searchR * 0.50));
+                double score = vCenter * (jVal + 1.0) * std::pow(branchScore, 1.5) * prox;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+        if (bestScore > 0.0) {
+            double sw = 0.0, sx = 0.0, sy = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = bestX + dx;
+                    int ny = bestY + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        double val = veinMap[ny * w + nx];
+                        sw += val;
+                        sx += nx * val;
+                        sy += ny * val;
+                    }
+                }
+            }
+            locPredicted[2] = (sw > 1e-6) ? QPointF(sx / sw, sy / sw) : QPointF(bestX, bestY);
+        } else {
+            locPredicted[2] = snapLocal(estP3, 0.055, 0.03);
+        }
+    }
+    occupiedLocal.append(locPredicted[2]);
+    QPointF deltaP3 = locPredicted[2] - estP3;
+    QPointF estP5 = rawLocalPoint(4) + deltaP3 * 0.45;
+    locPredicted[4] = snapLocal(estP5, 0.050, 0.03);
+    occupiedLocal.append(locPredicted[4]);
+    QPointF deltaP5 = locPredicted[4] - rawLocalPoint(4);
+    {
+        QPointF v13 = locPredicted[2] - locP1;
+        double len13 = std::hypot(v13.x(), v13.y());
+        QPointF dir13 = (len13 > 1e-6) ? (v13 / len13) : ex;
+        QPointF norm13(-dir13.y(), dir13.x());
+        double ang13 = std::atan2(dir13.y(), dir13.x());
+        double tCenter = 0.44;
+        double tHalfSpan = 0.13;
+        double sagCenter = len13 * 0.085;
+        double sagHalfSpan = qBound(10.0, len13 * 0.12, qMax(36.0, len13 * 0.14));
+        double rayLen = qBound(12.0, len13 * 0.22, qMax(36.0, len13 * 0.25));
+        double bestScore = 0.0;
+        QPointF bestPt = locP1 + v13 * tCenter + norm13 * sagCenter;
+        double bestFallbackVein = 0.0;
+        QPointF bestFallbackPt = bestPt;
+        int stepsAlong = qMax(14, qRound(len13 * tHalfSpan * 2.0));
+        int stepsPerp = qMax(8, qRound(sagHalfSpan));
+        for (int i = -stepsAlong / 2; i <= stepsAlong / 2; ++i) {
+            double t = tCenter + (static_cast<double>(i) / qMax(1, stepsAlong / 2)) * tHalfSpan;
+            QPointF baseOnLine = locP1 + v13 * t + norm13 * sagCenter;
+            for (int j = -stepsPerp; j <= stepsPerp; ++j) {
+                QPointF cand = baseOnLine + norm13 * j;
+                int x = qRound(cand.x());
+                int y = qRound(cand.y());
+                if (x < 2 || x >= w - 2 || y < 2 || y >= h - 2) continue;
+                double vCenter = veinMap[y * w + x];
+                if (vCenter <= 0.0) continue;
+                double normJ = static_cast<double>(j) / static_cast<double>(stepsPerp);
+
+                double prox = std::exp(-(normJ * normJ) * 0.45);
+                if (vCenter * prox > bestFallbackVein) {
+                    bestFallbackVein = vCenter * prox;
+                    bestFallbackPt = cand;
+                }
+                QPointF toP5 = locPredicted[4] - cand;
+                double angToP5 = std::atan2(toP5.y(), toP5.x());
+                double branchP5 = scoreThreeWayJunction(cand, { angToP5 }, rayLen);
+                double branchMain = scoreThreeWayJunction(cand, { ang13 + M_PI, ang13 }, rayLen * 0.85);
+                double jVal = junctionMap[y * w + x];
+                double score = (jVal * 0.5 + std::sqrt(vCenter)) * branchMain * (branchP5 * branchP5) * prox;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestPt = cand;
+                }
+            }
+        }
+        locPredicted[3] = (bestScore > 0.0) ? bestPt : bestFallbackPt;
+        occupiedLocal.append(locPredicted[3]);
+    }
+    QPointF estP6 = rawLocalPoint(5) + deltaP5 * 0.85;
+    {
+        int cx = qRound(estP6.x());
+        int cy = qRound(estP6.y());
+        int searchR = qBound(8, qRound(len12 * 0.055), qMax(30, qRound(len12 * 0.070)));
+        double minSep = len12 * 0.022;
+        double rayLen = qBound(6.0, len12 * 0.025, 18.0);
+        int x1 = qMax(2, cx - searchR);
+        int x2 = qMin(w - 3, cx + searchR);
+        int y1 = qMax(2, cy - searchR);
+        int y2 = qMin(h - 3, cy + searchR);
+        double bestScore = 0.0;
+        int bestX = cx, bestY = cy;
+        for (int y = y1; y <= y2; ++y) {
+            for (int x = x1; x <= x2; ++x) {
+                double distSq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (distSq > searchR * searchR) continue;
+                double uCand = ((x - locP1.x()) * ex.x() + (y - locP1.y()) * ex.y()) / len12;
+                if (uCand > 0.592) continue;
+                double vCenter = veinMap[y * w + x];
+                if (vCenter <= 0.0) continue;
+                bool tooClose = false;
+                for (const QPointF &occ : occupiedLocal) {
+                    if (std::hypot(occ.x() - x, occ.y() - y) < minSep) {
+                        tooClose = true;
+                        break;
+                    }
+                }
+                if (tooClose) continue;
+                QPointF toP5 = locPredicted[4] - QPointF(x, y);
+                double angToP5 = std::atan2(toP5.y(), toP5.x());
+                QVector<double> p6Branches = {
+                    angToP5,
+                    qDegreesToRadians(-3.0),
+                    qDegreesToRadians(128.0)
+                };
+                double branchScore = scoreThreeWayJunction(QPointF(x, y), p6Branches, rayLen);
+                double jVal = junctionMap[y * w + x];
+                double prox = std::exp(-distSq / (2.0 * searchR * searchR * 0.55));
+                double score = vCenter * (jVal + 1.0) * std::pow(branchScore, 1.8) * prox;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+        if (bestScore > 0.0) {
+            double sw = 0.0, sx = 0.0, sy = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = bestX + dx;
+                    int ny = bestY + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        double val = veinMap[ny * w + nx];
+                        sw += val;
+                        sx += nx * val;
+                        sy += ny * val;
+                    }
+                }
+            }
+            locPredicted[5] = (sw > 1e-6) ? QPointF(sx / sw, sy / sw) : QPointF(bestX, bestY);
+        } else {
+            locPredicted[5] = snapLocal(estP6, 0.055, 0.022);
+        }
+    }
+    occupiedLocal.append(locPredicted[5]);
+    QPointF deltaP6 = locPredicted[5] - rawLocalPoint(5);
+    locPredicted[6] = snapLocal(rawLocalPoint(6) + deltaP6 * 0.90, 0.038, 0.018);
+    occupiedLocal.append(locPredicted[6]);
+    QPointF v56 = locPredicted[5] - locPredicted[4];
+    double len56 = std::hypot(v56.x(), v56.y());
+    QPointF estP8From6 = locPredicted[5]
+            - ex * qMax(len56 * 0.55, len12 * 0.080)
+            + ey * qMax(len56 * 1.25, len12 * 0.215);
+    QPointF estP8Global = rawLocalPoint(7) + deltaP6 * 0.85;
+    QPointF estP8 = estP8From6 * 0.70 + estP8Global * 0.30;
+    {
+        int cx = qRound(estP8.x());
+        int cy = qRound(estP8.y());
+        int searchR = qBound(10, qRound(len12 * 0.085), qMax(40, qRound(len12 * 0.11)));
+        double minSep = len12 * 0.04;
+        double rayLen = qBound(8.0, len12 * 0.055, 28.0);
+        QVector <double> p8Branches = {
+            qDegreesToRadians(-72.0),
+            qDegreesToRadians(175.0),
+            qDegreesToRadians(22.0)
+        };
+        int x1 = qMax(2, cx - searchR);
+        int x2 = qMin(w - 3, cx + searchR);
+        int y1 = qMax(2, cy - searchR);
+        int y2 = qMin(h - 3, cy + searchR);
+        double bestScore = 0.0;
+        int bestX = cx, bestY = cy;
+        for (int y = y1; y <= y2; ++y) {
+            for (int x = x1; x <= x2; ++x) {
+                double distSq = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (distSq > searchR * searchR) continue;
+                double vCenter = veinMap[y * w + x];
+                if (vCenter <= 0.0) continue;
+                bool tooClose = false;
+                for (const QPointF &occ : occupiedLocal) {
+                    if (std::hypot(occ.x() - x, occ.y() - y) < minSep) {
+                        tooClose = true;
+                        break;
+                    }
+                }
+                if (tooClose) continue;
+                double branchScore = scoreThreeWayJunction(QPointF(x, y), p8Branches, rayLen);
+                double jVal = junctionMap[y * w + x];
+                double prox = std::exp(-distSq / (2.0 * searchR * searchR * 0.55));
+                double score = (jVal + 1.0) * std::pow(branchScore, 1.5) * prox;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestX = x;
+                    bestY = y;
+                }
+            }
+        }
+        if (bestScore > 0.0) {
+            double sw = 0.0, sx = 0.0, sy = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = bestX + dx;
+                    int ny = bestY + dy;
+                    if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                        double val = veinMap[ny * w + nx] + junctionMap[ny * w + nx];
+                        sw += val;
+                        sx += nx * val;
+                        sy += ny * val;
+                    }
+                }
+            }
+            locPredicted[7] = (sw > 1e-6) ? QPointF(sx / sw, sy / sw) : QPointF(bestX, bestY);
+        } else {
+            locPredicted[7] = snapLocal(estP8, 0.065, 0.03);
+        }
+        occupiedLocal.append(locPredicted[7]);
+    }
+    QVector<QPointF> predictedP(8);
+    for (int i = 0; i < 8; ++i) {
+        predictedP[i] = localToScene.map(locPredicted[i]);
+    }
+    return predictedP;
+}
+void MainWindow::updateSampleContours()
+{
+    int wingPts = expectedWingCount();
+    for (SampleGroup &grp : m_samples) {
+        QVector <QPointF>aliveWingPts;
+        for (MarkerItem *m : grp.wingMarkers) {
+            if (m) aliveWingPts.append(m->pos());
+        }
+        if (aliveWingPts.size() >= 3) {
+            bool hasP1P2 = (wingPts >= 7 && grp.wingMarkers.size() >= 2 && grp.wingMarkers[0] && grp.wingMarkers[1]);
+            if (hasP1P2) {
+                QPointF p1 = grp.wingMarkers[0]->pos();
+                QPointF p2 = grp.wingMarkers[1]->pos();
+                MarkerItem *m8 = grp.wingMarkers.last();
+                QPointF v12 = p2 - p1;
+                double len12 = std::hypot(v12.x(), v12.y());
+                if (len12 > 5.0) {
+                    QPointF ex = v12 / len12;
+                    QPointF ey(-ex.y(), ex.x());
+                    if (m8 && QPointF::dotProduct(m8->pos() - p1, ey) < 0.0) {
+                        ey = -ey;
+                    }
+                    QPolygonF wingPoly;
+                    wingPoly << (p1 - ex * (len12 * 0.35) - ey * (len12 * 0.12))
+                             << (p1 + ex * (len12 * 0.45) - ey * (len12 * 0.18))
+                             << (p2 + ex * (len12 * 0.35) - ey * (len12 * 0.10))
+                             << (p2 + ex * (len12 * 0.25) + ey * (len12 * 0.42))
+                             << (p1 + ex * (len12 * 0.50) + ey * (len12 * 0.72))
+                             << (p1 - ex * (len12 * 0.30) + ey * (len12 * 0.35));
+                    grp.wingContour = wingPoly;
+                }
+            } else {
+                QPointF c(0, 0);
+                for (const QPointF &pt : aliveWingPts) c += pt;
+                c /= aliveWingPts.size();
+                std::sort(aliveWingPts.begin(), aliveWingPts.end(), [&](const QPointF &a, const QPointF &b) {
+                    return std::atan2(a.y() - c.y(), a.x() - c.x()) <
+                            std::atan2(b.y() - c.y(), b.x() - c.x());
+                });
+                QPolygonF poly;
+                for (const QPointF &pt : aliveWingPts) {
+                    QPointF dir = pt - c;
+                    double d = std::hypot(dir.x(), dir.y());
+                    QPointF pad = (d > 1e-3) ? (dir / d) * qMax(45.0, d * 1.4) : QPointF(45.0, 0.0);
+                    poly << (pt + pad);
+                }
+                grp.wingContour = poly;
+            }
+        } else {
+            grp.wingContour.clear();
+        }
+
+        MarkerItem *p9Item = (grp.probMarkers.size() > 0) ? grp.probMarkers[0] : nullptr;
+        MarkerItem *p10Item = (grp.probMarkers.size() > 1) ? grp.probMarkers[1] : nullptr;
+        if (p9Item && p10Item) {
+            QPointF p9 = p9Item->pos();
+            QPointF p10 = p10Item->pos();
+            QPointF v = p10 - p9;
+            double len = std::hypot(v.x(), v.y());
+            if (len > 5.0) {
+                QPointF dir = v / len;
+                QPointF norm(-dir.y(), dir.x());
+                double padLong = len * 0.08;
+                double halfWidth = qBound(14.0, len * 0.13, 65.0);
+                QPolygonF probPoly;
+                probPoly << (p9  - dir * padLong - norm * halfWidth)
+                         << (p10 + dir * padLong - norm * halfWidth)
+                         << (p10 + dir * padLong + norm * halfWidth)
+                         << (p9  - dir * padLong + norm * halfWidth);
+                grp.probContour = probPoly;
+            }
+        } else if (p9Item || p10Item) {
+            QPointF pt = p9Item ? p9Item->pos() : p10Item->pos();
+            QPolygonF probPoly;
+            probPoly << (pt + QPointF(-90, -45))
+                     << (pt + QPointF(90, -45))
+                     << (pt + QPointF(90, 45))
+                     << (pt + QPointF(-90, 45));
+            grp.probContour = probPoly;
+        } else {
+            grp.probContour.clear();
+        }
+    }
+}
+void MainWindow::clearMarkers()
+{
+    bool hadMarkers = !m_markers.isEmpty() || !m_samples.isEmpty(); // <-- этой строки сейчас нет!
+    if (hadMarkers && !m_isRestoringUndo) {
+           pushUndoSnapshot(captureUndoSnapshot());
+       }
+    clearMarkerSelection();
+    m_samples.clear();
+    for (MarkerItem *marker : m_markers) {
+        m_scene->removeItem(marker);
+        delete marker;
+    }
+    m_markers.clear();
+
+    if (hadMarkers) {
+        setFileDirty(true);
+        hideAnalysisTabs();
+        if (m_batchMode == BatchMode::Merge) {
+            syncCurrentPageToMergedData();
+        } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+            syncCurrentInnerPageToSeparateData();
+        }
+    }
+    updateGroupList();
+
+
+    if (m_pixmapItem && m_workMode == WorkMode::Mark) {
+        updateTopConsoleIdleStatus();
+    } else {
+        setTopConsoleText("Все метки удалены");
+    }
+    updateTopConsoleForSample(-1);
+    m_cursorOverCompleteSample = false;
+}
+void MainWindow::calculateMorphometrics()
+{
+    if (m_batchMode == BatchMode::Merge) {
+        syncCurrentPageToMergedData();
+        auto stepForScheme = [](int idx) -> int {
+            switch (idx) {
+            case 0: return 3;
+            case 1: return 5;
+            case 2: return 7;
+            case 3: return 9;
+            case 4: return 8;
+            case 5: return 10;
+            default: return 8;
+            }
+        };
+
+        QVector<QPointF> allPoints;
+        QVector<int> allSampleNumbers;
+        int mainScheme = 4;
+        bool hasScheme = false;
+
+        for (int p = 0; p < m_mergedPages.size(); ++p) {
+            const MergedPageData &pg = m_mergedPages[p];
+            if (!hasScheme && pg.sampleCount > 0) {
+                mainScheme = pg.schemeIndex;
+                hasScheme = true;
+            }
+            if (p == m_currentMergedPageIdx && m_pixmapItem) {
+                int wingReq = expectedWingCount();
+                bool hasProb = currentSchemeHasProboscis();
+                for (int s = 0; s < m_samples.size(); ++s) {
+                    const SampleGroup &grp = m_samples[s];
+                    if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+                        for (MarkerItem *m : grp.wingMarkers) if (m) allPoints.append(m->pos());
+                        if (hasProb) {
+                            for (MarkerItem *m : grp.probMarkers) if (m) allPoints.append(m->pos());
+                        }
+                        allSampleNumbers.append(pg.startSampleIndex + s + 1);
+                    }
+                }
+            } else {
+                int st = stepForScheme(pg.schemeIndex);
+                int fullOnPage = pg.points.size() / st;
+                for (int g = 0; g < fullOnPage; ++g) {
+                    for (int k = 0; k < st; ++k) {
+                        allPoints.append(pg.points[g * st + k]);
+                    }
+                    allSampleNumbers.append(pg.startSampleIndex + g + 1);
+                }
+            }
+        }
+
+        m_lastAnalysis = AnalysisResult();
+        calculateAndShowIndices(allPoints, mainScheme, "Склеенный файл", allSampleNumbers);
+        return;
+    }
+
+    if (!m_pixmapItem && !m_tpsPoints.isEmpty()) {
+        calculateAndShowIndices(m_tpsPoints, 4, QFileInfo(m_currentOpenedFilePath).fileName());
+        return;
+    }
+
+    if (m_samples.isEmpty()) {
+        QMessageBox::information(this, "Расчет индексов", "На изображении нет расставленных меток.");
+        return;
+    }
+
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    QVector<QPointF> points;
+    QVector<int> sampleNumbers;
+    int incompleteCount = 0;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        const SampleGroup &grp = m_samples[s];
+        if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+            for (MarkerItem *m : grp.wingMarkers) if (m) points.append(m->pos());
+            if (hasProb) {
+                for (MarkerItem *m : grp.probMarkers) if (m) points.append(m->pos());
+            }
+            sampleNumbers.append(s + 1);
+        } else {
+            incompleteCount++;
+        }
+    }
+    m_lastAnalysis = AnalysisResult();
+    calculateAndShowIndices(points, m_schemeCombo->currentIndex(), m_schemeCombo->currentText(), sampleNumbers);
+    if (incompleteCount > 0 && !sampleNumbers.isEmpty()) {
+        setTopConsoleText(QString("Рассчитано образцов: %1 (пропущено неполных образцов: %2)")
+                          .arg(sampleNumbers.size())
+                          .arg(incompleteCount));
+    }
+}
+
+void MainWindow::runBackgroundAnalysis()
+{
+    if (m_batchMode == BatchMode::Merge) {
+        auto stepForScheme = [](int idx) -> int {
+            switch (idx) {
+            case 0: return 3;
+            case 1: return 5;
+            case 2: return 7;
+            case 3: return 9;
+            case 4: return 8;
+            case 5: return 10;
+            default: return 8;
+            }
+        };
+        QVector<QPointF> allPoints;
+        QVector<int> allSampleNumbers;
+        int mainScheme = 4;
+        bool hasScheme = false;
+
+        for (int p = 0; p < m_mergedPages.size(); ++p) {
+            const MergedPageData &pg = m_mergedPages[p];
+            if (!hasScheme && pg.sampleCount > 0) {
+                mainScheme = pg.schemeIndex;
+                hasScheme = true;
+            }
+            if (p == m_currentMergedPageIdx && m_pixmapItem) {
+                int wingReq = expectedWingCount();
+                bool hasProb = currentSchemeHasProboscis();
+                for (int s = 0; s < m_samples.size(); ++s) {
+                    const SampleGroup &grp = m_samples[s];
+                    if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+                        for (MarkerItem *m : grp.wingMarkers) if (m) allPoints.append(m->pos());
+                        if (hasProb) {
+                            for (MarkerItem *m : grp.probMarkers) if (m) allPoints.append(m->pos());
+                        }
+                        allSampleNumbers.append(pg.startSampleIndex + s + 1);
+                    }
+                }
+            } else {
+                int st = stepForScheme(pg.schemeIndex);
+                int fullOnPage = pg.points.size() / st;
+                for (int g = 0; g < fullOnPage; ++g) {
+                    for (int k = 0; k < st; ++k) {
+                        allPoints.append(pg.points[g * st + k]);
+                    }
+                    allSampleNumbers.append(pg.startSampleIndex + g + 1);
+                }
+            }
+        }
+        m_lastAnalysis = runMorphometricAnalysis(allPoints, mainScheme, allSampleNumbers);
+        return;
+    }
+
+    if (!m_pixmapItem && !m_tpsPoints.isEmpty()) {
+            return;
+        }
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    QVector<QPointF> points;
+    QVector<int> sampleNumbers;
+
+    for (int s = 0; s < m_samples.size(); ++s) {
+        const SampleGroup &grp = m_samples[s];
+        if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+            for (MarkerItem *m : grp.wingMarkers) if (m) points.append(m->pos());
+            if (hasProb) {
+                for (MarkerItem *m : grp.probMarkers) if (m) points.append(m->pos());
+            }
+            sampleNumbers.append(s + 1);
+        }
+    }
+
+    int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    m_lastAnalysis = runMorphometricAnalysis(points, schemeIdx, sampleNumbers);
+    if (!m_lastAnalysis.valid || m_lastAnalysis.fullGroups < 2) {
+        if (m_resultsTable) {
+            m_resultsTable->reset();
+            m_resultsTable->clearSpans();
+            m_resultsTable->clear();
+            m_resultsTable->setRowCount(0);
+            m_resultsTable->setColumnCount(0);
+        }
+        if (m_kartashevTable) {
+            m_kartashevTable->reset();
+            m_kartashevTable->clearSpans();
+            m_kartashevTable->clear();
+            m_kartashevTable->setRowCount(0);
+            m_kartashevTable->setColumnCount(0);
+        }
+        if (m_kartashevGauge) {
+            m_kartashevGauge->setValue(0);
+        }
+    }
+
+
+}
+
+
+AnalysisResult MainWindow::runMorphometricAnalysis(const QVector<QPointF> &points, int schemeIdx,
+                                                   const QVector<int> &sampleNumbers) const
+{
+    AnalysisResult res;
+    res.schemeIdx = schemeIdx;
+
+    int step = 8;
+    int wingPointsCount = 8;
+    bool hasProboscis = false;
+    switch (schemeIdx) {
+    case 0: step = 3;  wingPointsCount = 3; hasProboscis = false; break;
+    case 1: step = 5;  wingPointsCount = 3; hasProboscis = true;  break;
+    case 2: step = 7;  wingPointsCount = 7; hasProboscis = false; break;
+    case 3: step = 9;  wingPointsCount = 7; hasProboscis = true;  break;
+    case 4: step = 8;  wingPointsCount = 8; hasProboscis = false; break;
+    case 5: step = 10; wingPointsCount = 8; hasProboscis = true;  break;
+    default: break;
+    }
+
+    int fullGroups = points.size() / step;
+    if (fullGroups == 0) {
+        res.valid = false;
+        res.errorMessage = QString("Для выбранной схемы требуется минимум %1 меток на один образец.\nСейчас доступно: %2.")
+                .arg(step)
+                .arg(points.size());
+        return res;
+    }
+
+    res.valid = true;
+    res.fullGroups = fullGroups;
+    res.wingPointsCount = wingPointsCount;
+    res.canCalcDsa = (wingPointsCount >= 7);
+    res.canCalcHi  = (wingPointsCount == 8);
+    res.hasProboscis = hasProboscis;
+
+    auto dist = [](const QPointF &a, const QPointF &b) -> double {
+        return std::hypot(a.x() - b.x(), a.y() - b.y());
+    };
+
+    res.sampleNumbers.resize(fullGroups);
+    res.ciVals.resize(fullGroups);
+    res.dsaVals.resize(fullGroups);
+    res.hiVals.resize(fullGroups);
+    res.probVals.resize(fullGroups);
+    res.probPxVals.resize(fullGroups);
+    res.sampleBreedIndices.resize(fullGroups);
+    res.sampleBreedLabels.resize(fullGroups);
+
+    for (int g = 0; g < fullGroups; ++g) {
+        int base = g * step;
+        double ci = 0.0;
+        double hi = 0.0;
+        double dsaDeg = 0.0;
+
+        if (wingPointsCount == 3) {
+            QPointF p5 = points.at(base + 0);
+            QPointF p6 = points.at(base + 1);
+            QPointF p7 = points.at(base + 2);
+            double d67 = dist(p6, p7);
+            ci = (d67 > 1e-9) ? (dist(p5, p6) / d67) : 0.0;
+        } else {
+            int shift = (wingPointsCount == 8) ? 1 : 0;
+            QPointF p1 = points.at(base + 0);
+            QPointF p2 = points.at(base + 1);
+            QPointF p3 = points.at(base + 2);
+            QPointF p5 = points.at(base + 3 + shift);
+            QPointF p6 = points.at(base + 4 + shift);
+            QPointF p7 = points.at(base + 5 + shift);
+            QPointF p8 = points.at(base + 6 + shift);
+
+            double d67 = dist(p6, p7);
+            ci = (d67 > 1e-9) ? (dist(p5, p6) / d67) : 0.0;
+
+            if (res.canCalcHi) {
+                QPointF p4 = points.at(base + 3);
+                double d34 = dist(p3, p4);
+                hi = (d34 > 1e-9) ? (dist(p5, p7) / d34) : 0.0;
+            }
+
+            if (res.canCalcDsa) {
+                double dx12 = p2.x() - p1.x();
+                double dy12 = p2.y() - p1.y();
+                double len12Sq = dx12 * dx12 + dy12 * dy12;
+                if (len12Sq > 1e-9) {
+                    double t = ((p3.x() - p1.x()) * dx12 + (p3.y() - p1.y()) * dy12) / len12Sq;
+                    QPointF projH(p1.x() + t * dx12, p1.y() + t * dy12);
+                    double nx = -dy12;
+                    double ny = dx12;
+                    double vx = p8.x() - projH.x();
+                    double vy = p8.y() - projH.y();
+                    double cross = nx * vy - ny * vx;
+                    double dot = nx * vx + ny * vy;
+                    dsaDeg = -qRadiansToDegrees(std::atan2(cross, dot));
+                }
+            }
+        }
+
+        res.sampleNumbers[g] = (g < sampleNumbers.size()) ? sampleNumbers[g] : (g + 1);
+        res.ciVals[g] = ci;
+        res.dsaVals[g] = dsaDeg;
+        res.hiVals[g] = hi;
+
+        if (hasProboscis) {
+            QPointF prob1 = points.at(base + wingPointsCount);
+            QPointF prob2 = points.at(base + wingPointsCount + 1);
+            double dx = prob2.x() - prob1.x();
+            double dy = prob2.y() - prob1.y();
+            double lenPx = std::hypot(dx, dy);
+            res.probPxVals[g] = lenPx;
+            if (m_pxPerMmX > 0.0 && m_pxPerMmY > 0.0) {
+                res.probInMm = true;
+                res.probVals[g] = std::hypot(dx / m_pxPerMmX, dy / m_pxPerMmY);
+            } else {
+                res.probInMm = false;
+                res.probVals[g] = lenPx;
+            }
+        }
+    }
+
+    auto calcColumnStats = [](const QVector<double> &values) -> ColumnStats {
+        ColumnStats st;
+        int n = values.size();
+        if (n == 0) return st;
+        double sum = 0.0;
+        for (double v : values) sum += v;
+        st.mean = sum / n;
+        double sqDiffSum = 0.0;
+        for (double v : values) {
+            double diff = v - st.mean;
+            sqDiffSum += diff * diff;
+        }
+        st.stdDev = std::sqrt(sqDiffSum / n);
+        st.cv = (qAbs(st.mean) > 1e-12) ? (st.stdDev / qAbs(st.mean)) * 100.0 : 0.0;
+        double margin = (n > 1) ? (1.96 * st.stdDev) : 0.0;
+        st.ciMin = st.mean - margin;
+        st.ciMax = st.mean + margin;
+        return st;
+    };
+
+    res.statCi = calcColumnStats(res.ciVals);
+    if (res.canCalcDsa) res.statDsa = calcColumnStats(res.dsaVals);
+    if (res.canCalcHi)  res.statHi  = calcColumnStats(res.hiVals);
+    if (hasProboscis)   res.statProb = calcColumnStats(res.probVals);
+
+    auto laplaceIntervalProb = [](double minV, double maxV, double mean, double stdDev) -> double {
+        if (maxV < minV) std::swap(minV, maxV);
+        if (stdDev <= 1e-12) {
+            return (mean >= minV && mean <= maxV) ? 1.0 : 0.0;
+        }
+        double denom = stdDev * std::sqrt(2.0);
+        double p = 0.5 * std::erf((maxV - mean) / denom) - 0.5 * std::erf((minV - mean) / denom);
+        return qBound(0.0, p, 1.0);
+    };
+
+    int bCount = m_breedStandards.size();
+    res.kartashevPct = QVector<double>(bCount, 0.0);
+
+    if (fullGroups > 1) {
+        for (int i = 0; i < bCount; ++i) {
+            const BreedStandard &b = m_breedStandards[i];
+            double p = laplaceIntervalProb(b.ciMin, b.ciMax, res.statCi.mean, res.statCi.stdDev);
+            if (res.canCalcDsa) p *= laplaceIntervalProb(b.dsaMin, b.dsaMax, res.statDsa.mean, res.statDsa.stdDev);
+            if (res.canCalcHi)  p *= laplaceIntervalProb(b.hiMin,  b.hiMax,  res.statHi.mean,  res.statHi.stdDev);
+            if (hasProboscis && res.probInMm) {
+                p *= laplaceIntervalProb(b.probMin, b.probMax, res.statProb.mean, res.statProb.stdDev);
+            }
+            res.kartashevPct[i] = std::floor(p * 10000.0) / 100.0;
+        }
+    }
+
+    auto inRange = [](double val, double minV, double maxV) -> bool {
+        if (maxV < minV) std::swap(minV, maxV);
+        const double eps = 1e-9;
+        return (val >= minV - eps && val <= maxV + eps);
+    };
+    res.breedCounts = QVector<int>(bCount, 0);
+    res.hybridCount = 0;
+
+    for (int g = 0; g < fullGroups; ++g) {
+        double ciVal = res.ciVals[g];
+        double dsaVal = res.dsaVals[g];
+        double hiVal = res.hiVals[g];
+        double probMmVal = (hasProboscis && res.probInMm) ? res.probVals[g] : 0.0;
+        bool useProbForBreed = (hasProboscis && res.probInMm);
+
+        QVector<int> matchedIndices;
+        for (int bIdx = 0; bIdx < bCount; ++bIdx) {
+            const BreedStandard &b = m_breedStandards[bIdx];
+            if (!inRange(ciVal, b.ciMin, b.ciMax)) continue;
+            if (res.canCalcDsa && !inRange(dsaVal, b.dsaMin, b.dsaMax)) continue;
+            if (res.canCalcHi  && !inRange(hiVal,  b.hiMin,  b.hiMax))  continue;
+            if (useProbForBreed && !inRange(probMmVal, b.probMin, b.probMax)) continue;
+            matchedIndices.append(bIdx);
+        }
+
+        if (matchedIndices.isEmpty()) {
+            res.hybridCount++;
+            res.sampleBreedIndices[g] = -1;
+            res.sampleBreedLabels[g] = "Помесь";
+        } else if (matchedIndices.size() == 1) {
+            int bestIdx = matchedIndices.first();
+            res.breedCounts[bestIdx]++;
+            res.sampleBreedIndices[g] = bestIdx;
+            res.sampleBreedLabels[g] = m_breedStandards[bestIdx].name;
+        } else {
+            int bestIdx = matchedIndices.first();
+            for (int idx : matchedIndices) {
+                if (res.kartashevPct[idx] > res.kartashevPct[bestIdx]) {
+                    bestIdx = idx;
+                }
+            }
+            res.breedCounts[bestIdx]++;
+            res.sampleBreedIndices[g] = bestIdx;
+            res.sampleBreedLabels[g] = QString("%1 (%2 %)").arg(m_breedStandards[bestIdx].name).arg(res.kartashevPct[bestIdx], 0, 'f', 2);
+        }
+    }
+    res.hybridPct = (fullGroups > 0) ? (std::floor(10.0 * (100.0 * res.hybridCount / fullGroups)) / 10.0) : 0.0;
+
+
+    res.scoreHybrid = static_cast<int>(std::floor(-res.hybridPct / 5.0));
+    int prevailingIdx = 0;
+    for (int i = 1; i < bCount; ++i) {
+        if (res.kartashevPct[i] > res.kartashevPct[prevailingIdx]) {
+            prevailingIdx = i;
+        }
+    }
+    res.prevailingBreedIdx = (bCount > 0) ? prevailingIdx : -1;
+    res.prevailingPct = (bCount > 0) ? res.kartashevPct[prevailingIdx] : 0.0;
+    if (res.prevailingPct >= 100.0) res.scorePrevailing = 5;
+    else if (res.prevailingPct >= 90.0) res.scorePrevailing = 4;
+    else if (res.prevailingPct >= 80.0) res.scorePrevailing = 3;
+    else if (res.prevailingPct >= 70.0) res.scorePrevailing = 2;
+    else if (res.prevailingPct >= 60.0) res.scorePrevailing = 1;
+    else if (res.prevailingPct >= 50.0) res.scorePrevailing = 0;
+    else if (res.prevailingPct >= 40.0) res.scorePrevailing = -1;
+    else if (res.prevailingPct >= 30.0) res.scorePrevailing = -2;
+    else if (res.prevailingPct >= 20.0) res.scorePrevailing = -3;
+    else if (res.prevailingPct >= 10.0) res.scorePrevailing = -4;
+    else res.scorePrevailing = -5;
+    // Целостность семьи по кубитальному индексу
+    double cvCi = (qAbs(res.statCi.mean) > 1e-12) ? (100.0 * res.statCi.stdDev / res.statCi.mean) : 0.0;
+    double cvCiFloor = std::floor(100.0 * cvCi) / 100.0;
+    if (cvCi < 12.5) {
+        res.statusCiIntegrity = 1;
+        res.textCiIntegrity = QString("идеальная\nCv = %1 %").arg(cvCiFloor, 0, 'f', 2);
+        res.scoreCiIntegrity = 2;
+    } else if (cvCi < 20.0) {
+        res.statusCiIntegrity = 3;
+        res.textCiIntegrity = QString("нормальная\nCv = %1 %").arg(cvCiFloor, 0, 'f', 2);
+        res.scoreCiIntegrity = 1;
+    } else {
+        res.statusCiIntegrity = 4;
+        res.textCiIntegrity = QString("не обеспечена\nCv = %1 %").arg(cvCiFloor, 0, 'f', 2);
+        res.scoreCiIntegrity = 0;
+    }
+    // Целостность семьи по гантельному индексу
+    if (res.canCalcHi) {
+        double cvHi = (qAbs(res.statHi.mean) > 1e-12) ? (100.0 * res.statHi.stdDev / res.statHi.mean) : 0.0;
+        double cvHiFloor = std::floor(100.0 * cvHi) / 100.0;
+        if (cvHi < 6.5) {
+            res.statusHiIntegrity = 1;
+            res.textHiIntegrity = QString("идеальная\nCv = %1 %").arg(cvHiFloor, 0, 'f', 2);
+            res.scoreHiIntegrity = 2;
+        } else if (cvHi < 7.5) {
+            res.statusHiIntegrity = 3;
+            res.textHiIntegrity = QString("нормальная\nCv = %1 %").arg(cvHiFloor, 0, 'f', 2);
+            res.scoreHiIntegrity = 1;
+        } else {
+            res.statusHiIntegrity = 4;
+            res.textHiIntegrity = QString("не обеспечена\nCv = %1 %").arg(cvHiFloor, 0, 'f', 2);
+            res.scoreHiIntegrity = 0;
+        }
+    } else {
+        res.textHiIntegrity = "не рассчитывается";
+        res.scoreHiIntegrity = 0;
+    }
+    // Деление на 40 биометрических классов
+    static const double vecCi_min[40] = {
+        0.71,0.76,0.81,0.87,0.93,1.00,1.07,1.14,1.22,1.31,
+        1.40,1.50,1.61,1.73,1.86,2.00,2.16,2.33,2.53,2.75,
+        3.00,3.29,3.62,4.00,4.45,5.00,5.67,6.50,7.57,9.00,
+        9.63,10.30,11.02,11.79,12.62,13.50,14.45,15.46,16.54,17.70
+    };
+    static const double vecCi_max[40] = {
+        0.76,0.81,0.87,0.93,1.00,1.07,1.14,1.22,1.31,1.40,
+        1.50,1.61,1.73,1.86,2.00,2.16,2.33,2.53,2.75,3.00,
+        3.29,3.62,4.00,4.45,5.00,5.67,6.50,7.57,9.00,9.63,
+        10.30,11.02,11.79,12.62,13.50,14.45,15.46,16.54,17.70,18.94
+    };
+    static const double vecDsA_min[40] = {
+        -21.29,-20.28,-19.27,-18.27,-17.28,-16.29,-15.31,-14.33,-13.36,-12.39,
+        -11.42,-10.46,-9.50,-8.54,-7.59,-6.63,-5.68,-4.73,-3.78,-2.84,
+        -1.89,-0.95,0.00,0.95,1.89,2.84,3.78,4.73,5.68,6.63,
+        7.59,8.54,9.50,10.46,11.42,12.39,13.36,14.33,15.31,16.29
+    };
+    static const double vecDsA_max[40] = {
+        -20.28,-19.27,-18.27,-17.28,-16.29,-15.31,-14.33,-13.36,-12.39,-11.42,
+        -10.46,-9.50,-8.54,-7.59,-6.63,-5.68,-4.73,-3.78,-2.84,-1.89,
+        -0.95,0.00,0.95,1.89,2.84,3.78,4.73,5.68,6.63,7.59,
+        8.54,9.50,10.46,11.42,12.39,13.36,14.33,15.31,16.29,17.28
+    };
+    static const double vecHi_min[40] = {
+        0.523,0.538,0.553,0.568,0.584,0.600,0.616,0.630,0.648,0.666,
+        0.685,0.704,0.724,0.744,0.765,0.786,0.807,0.829,0.852,0.875,
+        0.899,0.923,0.948,0.974,1.000,1.027,1.053,1.083,1.113,1.143,
+        1.174,1.206,1.239,1.272,1.308,1.344,1.381,1.420,1.458,1.497
+    };
+    static const double vecHi_max[40] = {
+        0.538,0.553,0.568,0.584,0.600,0.616,0.630,0.648,0.666,0.685,
+        0.704,0.724,0.744,0.765,0.786,0.807,0.829,0.852,0.875,0.899,
+        0.923,0.948,0.974,1.000,1.027,1.053,1.083,1.113,1.143,1.174,
+        1.206,1.239,1.272,1.308,1.344,1.381,1.420,1.458,1.497,1.537
+    };
+    auto classifyAndScore = [&](const QVector<double> &vals,
+            const double cMin[40], const double cMax[40],
+            double stdLow, double stdHigh,
+            QVector<int> &outHist, QString &outText, int &outStatus) -> int {
+        outHist = QVector<int>(40, 0);
+
+        if (bCount == 0 || vals.isEmpty()) {
+            outText = "—";
+            outStatus = 0;
+            return 0;
+        }
+        if (stdHigh < stdLow) std::swap(stdLow, stdHigh);
+        for (double v : vals) {
+            if (v < cMin[0]) {
+                outHist[0]++;
+            } else if (v > cMax[39]) {
+                outHist[39]++;
+            } else {
+                for (int i = 0; i < 40; ++i) {
+                    if (v > cMin[i] && v <= cMax[i]) {
+                        outHist[i]++;
+                        break;
+                    }
+                }
+            }
+        }
+        int idxLow = 0;
+        int idxHigh = 39;
+        if (stdLow <= cMin[0]) {
+            idxLow = 0;
+        } else {
+            for (int i = 0; i < 40; ++i) {
+                if (stdLow > cMin[i] && stdLow <= cMax[i]) {
+                    idxLow = i;
+                    break;
+                }
+            }
+        }
+        if (stdHigh > cMax[39]) {
+            idxHigh = 39;
+        } else {
+            for (int i = 0; i < 40; ++i) {
+                if (stdHigh > cMin[i] && stdHigh <= cMax[i]) {
+                    idxHigh = i;
+                    break;
+                }
+            }
+        }
+        int critRank1 = 0;
+        int critRank2 = 0;
+        int stepLeft = 0;
+        for (int i = idxLow - 1; i >= 0; --i) {
+            stepLeft++;
+            if (stepLeft <= 3) critRank1 += outHist[i];
+            else critRank2 += outHist[i];
+        }
+        int stepRight = 0;
+        for (int i = idxHigh + 1; i < 40; ++i) {
+            stepRight++;
+            if (stepRight <= 3) critRank1 += outHist[i];
+            else critRank2 += outHist[i];
+        }
+        double pct1 = (100.0 * critRank1) / fullGroups;
+        double pct2 = (100.0 * critRank2) / fullGroups;
+        if (critRank1 == 0 && critRank2 == 0) {
+            outText = "отсутствует";
+            outStatus = 1;
+            return 3;
+        } else if (pct1 < 7.50 && pct2 < 1.00) {
+            outText = "несущественная";
+            outStatus = 2;
+            return 2;
+        } else if (pct1 < 15.00 && pct2 < 2.00) {
+            outText = "в допустимых\nпределах";
+            outStatus = 3;
+            return 1;
+        } else {
+            outText = "гибрид";
+            outStatus = 4;
+            return 0;
+        }
+    };
+    const BreedStandard &pb = (bCount > 0) ? m_breedStandards[prevailingIdx] : BreedStandard();
+    res.scoreHybCi = classifyAndScore(res.ciVals, vecCi_min, vecCi_max, pb.ciMin, pb.ciMax,
+                                      res.histCi, res.textHybCi, res.statusHybCi);
+    if (res.canCalcDsa) {
+        res.scoreHybDsa = classifyAndScore(res.dsaVals, vecDsA_min, vecDsA_max, pb.dsaMin, pb.dsaMax,
+                                           res.histDsA, res.textHybDsa, res.statusHybDsa);
+    } else {
+        res.textHybDsa = "не рассчитывается";
+        res.statusHybDsa = 0;
+        res.scoreHybDsa = 0;
+    }
+    if (res.canCalcHi) {
+        res.scoreHybHi = classifyAndScore(res.hiVals, vecHi_min, vecHi_max, pb.hiMin, pb.hiMax,
+                                          res.histHi, res.textHybHi, res.statusHybHi);
+    } else {
+        res.textHybHi = "не рассчитывается";
+        res.statusHybHi = 0;
+        res.scoreHybHi = 0;
+    }
+    res.totalScore = res.scoreHybrid + res.scorePrevailing + res.scoreCiIntegrity + res.scoreHiIntegrity
+            + res.scoreHybCi + res.scoreHybDsa + res.scoreHybHi;
+    return res;
+}
+void MainWindow::populateResultsTables(const AnalysisResult &res)
+{
+
+    if (m_fullscreenResultsTable != 0) {
+        m_fullscreenResultsTable = 0;
+        if (m_leftResWidget) m_leftResWidget->setVisible(true);
+        if (m_rightResWidget) m_rightResWidget->setVisible(true);
+        if (!m_savedSplitterState.isEmpty() && m_resultsSplitter) {
+            m_resultsSplitter->restoreState(m_savedSplitterState);
+        }
+    }
+    int fullGroups = res.fullGroups;
+
+    bool hasSampleList = (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+            || (m_pixmapItem != nullptr && !m_samples.isEmpty());
+    int displayRowsCount = (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+            ? totalMergedSamplesCount()
+            : ((m_pixmapItem != nullptr && !m_samples.isEmpty()) ? m_samples.size() : fullGroups);
+
+    QStringList headers;
+    headers << "Номер\nобразца" << "Кубитальный\nиндекс";
+    int colDsa = -1, colHi = -1, colProb = -1;
+    if (res.canCalcDsa) {
+        colDsa = headers.size();
+        headers << "Дискоидальное\nсмещение";
+    }
+    if (res.canCalcHi) {
+        colHi = headers.size();
+        headers << "Гантельный\nиндекс";
+    }
+    if (res.hasProboscis) {
+        colProb = headers.size();
+        headers << "Длина\nхоботка";
+    }
+    int colBreed = headers.size();
+    headers << "Предполагаемая\nпорода";
+    int rowMean    = displayRowsCount + 1;
+    int rowStd     = displayRowsCount + 2;
+    int rowCv      = displayRowsCount + 3;
+    int rowCiTitle = displayRowsCount + 4;
+    int rowCiMin   = displayRowsCount + 5;
+    int rowCiMax   = displayRowsCount + 6;
+    int totalRows  = displayRowsCount + 7;
+    int totalCols  = headers.size();
+    m_resultsTable->reset();
+    m_resultsTable->clearSpans();
+    m_resultsTable->clear();
+    m_resultsTable->setRowCount(totalRows);
+    m_resultsTable->setColumnCount(totalCols);
+
+    m_resultsTable->horizontalHeader()->setVisible(false);
+    m_resultsTable->verticalHeader()->setVisible(false);
+    m_resultsTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    m_resultsTable->verticalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    m_resultsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_resultsTable->setSelectionMode(QAbstractItemView::NoSelection);
+    m_resultsTable->setFocusPolicy(Qt::NoFocus);
+    m_resultsTable->setWordWrap(true);
+    m_resultsTable->setShowGrid(true);
+    m_resultsTable->setGridStyle(Qt::SolidLine);
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+   #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+       if (m_currentTheme == AppTheme::System)
+           isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+   #endif
+    const QColor tblBaseBg = isDark ? QColor(30, 30, 32)   : QColor(255, 255, 255);
+    const QColor tblTextFg = isDark ? QColor(235, 235, 235) : QColor(20, 20, 20);
+    const QString gridCol  = isDark ? "#55555A" : "#888888";
+    m_resultsTable->setStyleSheet(QString(
+                                      "QTableWidget {"
+                                      "  background-color: %1;"
+                                      "  color: %2;"
+                                      "  gridline-color: %3;"
+                                      "  border: 1px solid %3;"
+                                      "}"
+                                      ).arg(tblBaseBg.name(), tblTextFg.name(), gridCol));
+
+
+    class FullGridDelegate : public QStyledItemDelegate {
+      public:
+          explicit FullGridDelegate(QObject *parent = nullptr) : QStyledItemDelegate(parent) {}
+          void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+              QVariant bgVar = index.data(Qt::BackgroundRole);
+              if (bgVar.isValid() && bgVar.canConvert<QBrush>()) {
+                  painter->fillRect(option.rect, bgVar.value<QBrush>());
+              }
+
+              QStyleOptionViewItem opt = option;
+              initStyleOption(&opt, index);
+              // Отключаем заливку стандартного фона поверх нашей кисти
+              opt.backgroundBrush = Qt::NoBrush;
+              QStyledItemDelegate::paint(painter, opt, index);
+
+              painter->save();
+              painter->setPen(QPen(QColor("#888888"), 1));
+              if (index.row() == 0) {
+                  painter->drawLine(option.rect.topLeft(), option.rect.topRight());
+              }
+              if (index.column() == 0) {
+                  painter->drawLine(option.rect.topLeft(), option.rect.bottomLeft());
+              }
+              painter->restore();
+          }
+      };if (!m_resultsTable->property("hasCustomGrid").toBool()) {
+        m_resultsTable->setItemDelegate(new FullGridDelegate(m_resultsTable));
+        m_resultsTable->setProperty("hasCustomGrid", true);
+    }
+    if (m_persistedLeftColWidths.contains(totalCols) && m_persistedLeftColWidths[totalCols].size() == totalCols) {
+        const QVector<int> &savedW = m_persistedLeftColWidths[totalCols];
+
+        for (int c = 0; c < totalCols; ++c) {
+            m_resultsTable->setColumnWidth(c, savedW[c]);
+        }
+    } else {
+        m_resultsTable->setColumnWidth(0, 85);
+        for (int c = 1; c < colBreed; ++c) {
+            m_resultsTable->setColumnWidth(c, 115);
+        }
+        m_resultsTable->setColumnWidth(colBreed, 285);
+    }
+    m_resultsTable->horizontalHeader()->setStretchLastSection(false);
+    m_resultsTable->setRowHeight(0, m_persistedLeftHeaderH);
+    for (int r = 1; r <= displayRowsCount; ++r) {
+        m_resultsTable->setRowHeight(r, 26);
+    }
+
+    if (m_persistedLeftFooterH.size() == 6) {
+        m_resultsTable->setRowHeight(rowMean,    m_persistedLeftFooterH[0]);
+        m_resultsTable->setRowHeight(rowStd,     m_persistedLeftFooterH[1]);
+        m_resultsTable->setRowHeight(rowCv,      m_persistedLeftFooterH[2]);
+        m_resultsTable->setRowHeight(rowCiTitle, m_persistedLeftFooterH[3]);
+        m_resultsTable->setRowHeight(rowCiMin,   m_persistedLeftFooterH[4]);
+        m_resultsTable->setRowHeight(rowCiMax,   m_persistedLeftFooterH[5]);
+    }
+
+    QColor headerBg = isDark ? QColor(30, 30, 32) : QColor(255, 255, 255);
+    auto setCell = [&](int row, int col, const QString &text, bool isHeader = false) {
+        auto *item = new QTableWidgetItem(text);
+        item->setTextAlignment(Qt::AlignCenter);
+        if (isHeader) {
+            item->setBackground(headerBg);
+        }
+        m_resultsTable->setItem(row, col, item);
+    };
+    for (int c = 0; c < totalCols; ++c) {
+        setCell(0, c, headers[c], true);
+    }
+    m_resultsTable->setSpan(rowCiTitle, 0, 1, totalCols);
+    for (int c = 0; c < totalCols; ++c) {
+        setCell(rowCiTitle, c, c == 0 ? "Доверительный интервал 95%" : "", true);
+    }
+    setCell(rowMean,  0, "Среднее\nзначение", true);
+    setCell(rowStd,   0, "Среднее\nквадратичное\nотклонение", true);
+    setCell(rowCv,    0, "Коэффициент\nвариации, %", true);
+    setCell(rowCiMin, 0, "Минимальное\nзначение", true);
+    setCell(rowCiMax, 0, "Максимальное\nзначение", true);
+    setCell(rowMean,  colBreed, "х");
+    setCell(rowStd,   colBreed, "х");
+    setCell(rowCv,    colBreed, "х");
+    setCell(rowCiMin, colBreed, "х");
+    setCell(rowCiMax, colBreed, "х");
+    auto fillStatsCells = [&](int col, const ColumnStats &st, const QString &unitSuffix = QString()) {
+        if (col < 0) return;
+        auto fmt = [&](double val) -> QString {
+            return unitSuffix.isEmpty()
+                    ? QString::number(val, 'f', 6)
+                    : QString("%1 %2").arg(val, 0, 'f', 6).arg(unitSuffix);
+        };
+        setCell(rowMean,  col, fmt(st.mean));
+        setCell(rowStd,   col, fmt(st.stdDev));
+        setCell(rowCv,    col, QString::number(st.cv, 'f', 6));
+        setCell(rowCiMin, col, fmt(st.ciMin));
+        setCell(rowCiMax, col, fmt(st.ciMax));
+    };
+    QColor errBg = isDark ? QColor("#5C1D24") : QColor("#FEE2E2");
+    QColor errFg = isDark ? QColor("#FCA5A5") : QColor("#991B1B");
+
+    for (int idx = 0; idx < displayRowsCount; ++idx) {
+        int row = idx + 1;
+        int sampleNum =hasSampleList  ? (idx + 1) : res.sampleNumbers[idx];
+        int g = hasSampleList ? res.sampleNumbers.indexOf(sampleNum) : idx;
+
+        setCell(row, 0, QString::number(sampleNum), true);
+
+        if (g < 0) {
+            // Образец с недостающими метками: объединяем ячейки со 2-го столбца до конца строки
+            if (totalCols > 2) {
+                m_resultsTable->setSpan(row, 1, 1, totalCols - 1);
+            }
+            for (int c = 1; c < totalCols; ++c) {
+                setCell(row, c, c == 1 ? "На образце проставлены не все метки" : "");
+                if (auto *cell = m_resultsTable->item(row, c)) {
+                    cell->setData(Qt::UserRole, 4);
+                    cell->setBackground(errBg);
+                    cell->setForeground(errFg);
+                    cell->setToolTip("На образце не проставлены все необходимые метки");
+                    QFont f = cell->font();
+                    f.setBold(true);
+                    cell->setFont(f);
+                }
+            }
+            continue;
+        }
+
+        setCell(row, 1, QString::number(res.ciVals[g], 'f', 6));
+        if (colDsa != -1) setCell(row, colDsa, QString::number(res.dsaVals[g], 'f', 6));
+        if (colHi != -1)  setCell(row, colHi,  QString::number(res.hiVals[g], 'f', 6));
+        if (colProb != -1) {
+            if (res.probInMm) {
+                setCell(row, colProb, QString("%1 мм (%2 px)").arg(res.probVals[g], 0, 'f', 6).arg(res.probPxVals[g], 0, 'f', 2));
+            } else {
+                setCell(row, colProb, QString("%1 px").arg(res.probPxVals[g], 0, 'f', 6));
+            }
+        }
+        setCell(row, colBreed, res.sampleBreedLabels[g]);
+        int badCol = -1;
+        double ci = res.ciVals[g];
+        if (ci < 0.71 || ci > 18.94) {
+            badCol = 1;
+        } else if (res.canCalcDsa && (res.dsaVals[g] < -21.29 || res.dsaVals[g] > 17.28)) {
+            badCol = colDsa;
+        } else if (res.canCalcHi && (res.hiVals[g] < 0.523 || res.hiVals[g] > 1.537)) {
+            badCol = colHi;
+        } else if (res.hasProboscis && res.probInMm && (res.probVals[g] < 5.0 || res.probVals[g] > 8.0)) {
+            badCol = colProb;
+        }
+
+
+        QString errText = validateSampleMarkers(sampleNum - 1, g);
+        if (badCol != -1 || !errText.isEmpty()) {
+            QString tip = errText.isEmpty() ? "Значение выходит за допустимые пределы" : errText;
+            if (badCol != -1) {
+                if (auto *valCell = m_resultsTable->item(row, badCol)) {
+                    valCell->setData(Qt::UserRole, 4);
+                    valCell->setBackground(errBg);
+                    valCell->setForeground(errFg);
+                    valCell->setToolTip(tip);
+                    QFont f = valCell->font();
+                    f.setBold(true);
+                    valCell->setFont(f);
+                }
+            }
+            if (auto *breedCell = m_resultsTable->item(row, colBreed)) {
+                breedCell->setText("Ошибка меток!");
+                breedCell->setToolTip(tip);
+                breedCell->setData(Qt::UserRole, 4);
+                breedCell->setBackground(errBg);
+                breedCell->setForeground(errFg);
+                QFont f = breedCell->font();
+                f.setBold(true);
+                breedCell->setFont(f);
+            }
+        }
+    }
+
+
+
+    fillStatsCells(1, res.statCi);
+    if (colDsa != -1) fillStatsCells(colDsa, res.statDsa);
+    if (colHi != -1)  fillStatsCells(colHi,  res.statHi);
+    if (colProb != -1) fillStatsCells(colProb, res.statProb, res.probInMm ? "мм" : "px");
+        if (m_kartashevTable) {
+            m_kartashevTable->reset();
+            m_kartashevTable->clearSpans();
+            m_kartashevTable->clear();
+
+        QStringList list;
+        list << "Показатель"
+             << "Количество исследованных образцов"
+             << "Количество неидентифицированных (помесных) образцов"
+             << "Превалирующая порода"
+             << "Вероятностная оценка соответствия исследуемой семьи признакам превалирующей породы"
+             << "Целостность семьи по кубитальному индексу"
+             << "Целостность семьи по гантельному индексу"
+             << "Степень гибридизации по кубитальному индексу"
+             << "Степень гибридизации по дискоидальному смещению"
+             << "Степень гибридизации по гантельному индексу"
+             << "Итоговая сумма набранных баллов";
+        m_kartashevTable->setRowCount(list.size());
+        m_kartashevTable->setColumnCount(3);
+        m_kartashevTable->horizontalHeader()->setVisible(false);
+        m_kartashevTable->verticalHeader()->setVisible(false);
+        m_kartashevTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+        m_kartashevTable->verticalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+        m_kartashevTable->horizontalHeader()->setStretchLastSection(false);
+        m_kartashevTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_kartashevTable->setSelectionMode(QAbstractItemView::NoSelection);
+        m_kartashevTable->setFocusPolicy(Qt::NoFocus);
+        m_kartashevTable->setWordWrap(true);
+        m_kartashevTable->setShowGrid(true);
+        m_kartashevTable->setGridStyle(Qt::SolidLine);
+        m_kartashevTable->setStyleSheet(QString(
+                                            "QTableWidget {"
+                                            "  background-color: %1;"
+                                            "  color: %2;"
+                                            "  gridline-color: %3;"
+                                            "  border: 1px solid %3;"
+                                            "}"
+                                            ).arg(tblBaseBg.name(), tblTextFg.name(), gridCol));
+
+        if (!m_kartashevTable->itemDelegate()) {
+            m_kartashevTable->setItemDelegate(new FullGridDelegate(m_kartashevTable));
+        }
+        m_kartashevTable->setSpan(3, 1, 1, 2);
+        for (int c = 0; c < 3; ++c) {
+            m_kartashevTable->setColumnWidth(c, (c < m_persistedRightColWidths.size()) ? m_persistedRightColWidths[c] : 150);
+        }
+        for (int r = 0; r < 11; ++r) {
+            m_kartashevTable->setRowHeight(r, (r < m_persistedRightRowHeights.size()) ? m_persistedRightRowHeights[r] : 34);
+        }
+        auto makeKItem = [&](int r, int c, const QString &text, Qt::Alignment align = Qt::AlignCenter, int fontSize = 10, bool isHdr = false) -> QTableWidgetItem * {
+            auto *it = new QTableWidgetItem(text);
+            it->setFont(QFont("", fontSize));
+            it->setTextAlignment(align);
+            it->setFlags(Qt::ItemIsEnabled);
+            if (isHdr) it->setBackground(headerBg);
+            m_kartashevTable->setItem(r, c, it);
+            return it;
+        };
+        auto setCellStatus = [&](QTableWidgetItem *it, int level) {
+            if (!it || level <= 0) return;
+            it->setData(Qt::UserRole, level);
+            QColor bg, fg;
+            if (level == 1) {
+                bg = isDark ? QColor("#163826") : QColor("#DCFCE7");
+                fg = isDark ? QColor("#86EFAC") : QColor("#14532D");
+            } else if (level == 2) {
+                bg = isDark ? QColor("#253A1B") : QColor("#ECFCCB");
+                fg = isDark ? QColor("#BEF264") : QColor("#365314");
+            } else if (level == 3) {
+                bg = isDark ? QColor("#3F2E14") : QColor("#FEF3C7");
+                fg = isDark ? QColor("#FDE047") : QColor("#78350F");
+            } else if (level == 4) {
+                bg = isDark ? QColor("#451A1E") : QColor("#FEE2E2");
+                fg = isDark ? QColor("#FCA5A5") : QColor("#7F1D1D");
+            }
+            it->setBackground(bg);
+            it->setForeground(fg);
+        };
+        for (int i = 0; i < list.size(); ++i) {
+            makeKItem(i, 0, list[i], i == 0 ? Qt::AlignCenter : (Qt::AlignVCenter | Qt::AlignLeft), i == 0 ? 11 : 10, i == 0);
+        }
+        makeKItem(0, 1, "Значение", Qt::AlignCenter, 11, true);
+        makeKItem(0, 2, "Баллы", Qt::AlignCenter, 11, true);
+        makeKItem(1, 1, QString::number(res.fullGroups));
+        makeKItem(1, 2, "");
+        makeKItem(2, 1, QString("%1 (%2 %)").arg(res.hybridCount).arg(res.hybridPct, 0, 'f', 1));
+        makeKItem(2, 2, QString::number(res.scoreHybrid));
+        if (res.prevailingBreedIdx < 0 || res.hybridPct > res.prevailingPct) {
+            makeKItem(3, 1, QString("Помесь (%1 %)").arg(res.hybridPct, 0, 'f', 1));
+        } else {
+            const BreedStandard &pb = m_breedStandards[res.prevailingBreedIdx];
+            makeKItem(3, 1, QString("%1\n%2 %3 %").arg(pb.name, pb.latinName).arg(res.prevailingPct, 0, 'f', 2));
+        }
+        makeKItem(4, 1, QString::number(res.prevailingPct, 'f', 2) + " %");
+        makeKItem(4, 2, QString::number(res.scorePrevailing));
+        auto *itCiInt = makeKItem(5, 1, res.textCiIntegrity);
+        setCellStatus(itCiInt, res.statusCiIntegrity);
+        makeKItem(5, 2, QString::number(res.scoreCiIntegrity));
+        auto *itHiInt = makeKItem(6, 1, res.textHiIntegrity);
+        if (res.canCalcHi) setCellStatus(itHiInt, res.statusHiIntegrity);
+        makeKItem(6, 2, QString::number(res.scoreHiIntegrity));
+        auto *itHybCi = makeKItem(7, 1, res.textHybCi);
+        setCellStatus(itHybCi, res.statusHybCi);
+        makeKItem(7, 2, QString::number(res.scoreHybCi));
+        auto *itHybDsa = makeKItem(8, 1, res.textHybDsa);
+        setCellStatus(itHybDsa, res.statusHybDsa);
+        makeKItem(8, 2, QString::number(res.scoreHybDsa));
+        auto *itHybHi = makeKItem(9, 1, res.textHybHi);
+        setCellStatus(itHybHi, res.statusHybHi);
+        makeKItem(9, 2, QString::number(res.scoreHybHi));
+        makeKItem(10, 1, "");
+        makeKItem(10, 2, QString::number(res.totalScore));
+        if (m_kartashevGauge) {
+            m_kartashevGauge->setValue(res.totalScore);
+        }
+        int totalTableH = 2;
+        for (int r = 0; r < m_kartashevTable->rowCount(); ++r) {
+            totalTableH += m_kartashevTable->rowHeight(r);
+        }
+        int hScrollH = m_kartashevTable->horizontalScrollBar()
+                ? m_kartashevTable->horizontalScrollBar()->sizeHint().height()
+                : 16;
+        m_kartashevTable->setFixedHeight(totalTableH + hScrollH);
+        m_kartashevTable->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    }
+
+        m_resultsTable->viewport()->update();
+        if (m_kartashevTable) m_kartashevTable->viewport()->update();
+
+        if (m_tabWidget) {
+            m_tabWidget->setTabVisible(2, true);
+            m_tabWidget->setTabVisible(3, true);
+            m_tabWidget->setCurrentIndex(2);
+            QTimer::singleShot(0, this, [this]() { fitResultsTablesToSplitter(); });
+        }
+
+        if (m_chartsWidget) {
+            m_chartsWidget->updateData(res, m_breedStandards, m_samplePlotColor, isDark);
+        }
+        updateResultsBottomConsole();
+    }
+
+void MainWindow::calculateAndShowIndices(const QVector<QPointF> &points, int schemeIdx,
+                                         const QString &sourceTitle, const QVector<int> &sampleNumbers)
+{
+    Q_UNUSED(sourceTitle);
+    m_lastAnalysis = runMorphometricAnalysis(points, schemeIdx, sampleNumbers);
+    if (!m_lastAnalysis.valid) {
+        if (m_resultsTable) {
+            m_resultsTable->clearSpans();
+            m_resultsTable->clear();
+            m_resultsTable->setRowCount(0);
+        }
+        if (m_kartashevTable) {
+            m_kartashevTable->clearSpans();
+            m_kartashevTable->clear();
+            m_kartashevTable->setRowCount(0);
+        }
+        if (m_kartashevGauge) {
+            m_kartashevGauge->setValue(0);
+        }
+        QMessageBox::warning(this, "Недостаточно меток", m_lastAnalysis.errorMessage);
+        return;
+    }
+    populateResultsTables(m_lastAnalysis);
+}
+
+
+void MainWindow::resetZoom()
+{
+    if (!m_pixmapItem || !m_view) return;
+    m_fitToWindow = true;
+    QRectF imgRect = m_pixmapItem->boundingRect();
+    QSizeF viewSize = m_view->viewport()->size();
+    if (imgRect.isEmpty() || viewSize.isEmpty()) return;
+
+    double scaleX = viewSize.width() / imgRect.width();
+    double scaleY = viewSize.height() / imgRect.height();
+    m_scale = qMin(scaleX, scaleY);
+
+    m_scene->setSceneRect(imgRect);
+    m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setAlignment(Qt::AlignCenter);
+    m_view->setTransformationAnchor(QGraphicsView::NoAnchor);
+
+    QTransform t;
+    t.scale(m_scale, m_scale);
+    m_view->setTransform(t);
+    m_view->centerOn(imgRect.center());
+
+    updateZoomActions();
+    syncZoomComboText();
+}
+void MainWindow::applyTransform()
+{
+    if (!m_pixmapItem || !m_view) return;
+    QRectF imgRect = m_pixmapItem->boundingRect();
+    QPointF prevCenter = m_view->mapToScene(m_view->viewport()->rect().center());
+
+    m_scene->setSceneRect(imgRect);
+    m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_view->setAlignment(Qt::AlignCenter);
+    m_view->setTransformationAnchor(QGraphicsView::NoAnchor);
+
+    QTransform t;
+    t.scale(m_scale, m_scale);
+    m_view->setTransform(t);
+    m_view->centerOn(prevCenter);
+
+    syncZoomComboText();
+}
+void MainWindow::zoomAt(double factor, const QPointF &viewPos)
+{
+    if (!m_pixmapItem || !m_view) return;
+
+    QRectF imgRect = m_pixmapItem->boundingRect();
+    QSizeF vpSize = m_view->viewport()->size();
+    if (imgRect.isEmpty() || vpSize.isEmpty()) return;
+
+    double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
+    double minScale = qMin(fitScale, 1.0);
+
+    double newScale = m_scale * factor;
+    if (newScale > 15.0) return;
+    if (factor < 1.0 && newScale < minScale) {
+        if (qAbs(m_scale - minScale) < 1e-4) return;
+        newScale = minScale;
+    }
+
+    QPointF scenePos = m_view->mapToScene(viewPos.toPoint()) +
+                       (viewPos - QPointF(viewPos.toPoint())) / m_scale;
+
+    m_fitToWindow = (qAbs(newScale - fitScale) < 1e-4 && factor < 1.0);
+    m_scale = newScale;
+
+    if (m_keepZoomPointAtEdges) {
+        // Режим 1: Удерживать точку под курсором при уменьшении (разрешены поля вокруг снимка)
+        double padX = vpSize.width() / m_scale;
+        double padY = vpSize.height() / m_scale;
+        m_scene->setSceneRect(imgRect.adjusted(-padX, -padY, padX, padY));
+
+        m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_view->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        m_view->setTransformationAnchor(QGraphicsView::NoAnchor);
+
+        QTransform t;
+        t.scale(m_scale, m_scale);
+        m_view->setTransform(t);
+
+        auto alignPointToCursor = [this, scenePos, viewPos]() {
+            if (!m_pixmapItem || !m_view) return;
+            int targetH = qRound(scenePos.x() * m_scale - viewPos.x());
+            int targetV = qRound(scenePos.y() * m_scale - viewPos.y());
+            m_view->horizontalScrollBar()->setValue(targetH);
+            m_view->verticalScrollBar()->setValue(targetV);
+        };
+
+        alignPointToCursor();
+        QTimer::singleShot(0, this, alignPointToCursor);
+    } else {
+        // Режим 2: Без пустых полей по краям (при уменьшении у краёв изображение прижимается к границе окна)
+        m_scene->setSceneRect(imgRect);
+        m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_view->setAlignment(Qt::AlignCenter);
+        m_view->setTransformationAnchor(QGraphicsView::NoAnchor);
+
+        QTransform t;
+        t.scale(m_scale, m_scale);
+        m_view->setTransform(t);
+
+        auto alignNoMargins = [this, scenePos, viewPos]() {
+            if (!m_pixmapItem || !m_view) return;
+            QRectF ir = m_pixmapItem->boundingRect();
+            QSizeF vs = m_view->viewport()->size();
+            if (ir.width() * m_scale > vs.width()) {
+                m_view->horizontalScrollBar()->setValue(qRound(scenePos.x() * m_scale - viewPos.x()));
+            }
+            if (ir.height() * m_scale > vs.height()) {
+                m_view->verticalScrollBar()->setValue(qRound(scenePos.y() * m_scale - viewPos.y()));
+            }
+        };
+
+        alignNoMargins();
+        QTimer::singleShot(0, this, alignNoMargins);
+    }
+
+    updateZoomActions();
+    syncZoomComboText();
+}
+void MainWindow::centerOnClamped(const QPointF &scenePos)
+{
+    if (!m_pixmapItem || !m_view) return;
+    // Так как m_scene->setSceneRect(imgRect) и AlignCenter,
+    // QGraphicsView::centerOn() сам удерживает края картинки в границах окна без пустых полей
+    m_view->centerOn(scenePos);
+}
+void MainWindow::zoomIn()
+{
+    zoomAt(1.25, QRectF(m_view->viewport()->rect()).center());
+}
+void MainWindow::zoomOut()
+{
+    zoomAt(0.8, QRectF(m_view->viewport()->rect()).center());
+}
+
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (!event->mimeData()->hasUrls()) {
+        event->ignore();
+        return;
+    }
+
+    for (const QUrl &url : event->mimeData()->urls()) {
+        const QString filePath = url.toLocalFile();
+        if (filePath.isEmpty()) continue;
+
+        bool isImage = !QImageReader::imageFormat(filePath).isEmpty();
+        bool isAmp = filePath.endsWith(".amp", Qt::CaseInsensitive);
+        bool isAek = filePath.endsWith(".aek", Qt::CaseInsensitive);
+        bool isTps = filePath.endsWith(".tps", Qt::CaseInsensitive);
+
+        if (isImage || isAmp || isAek || isTps) {
+            setDropHighlight(true);
+            event->acceptProposedAction();
+            return;
+        }
+    }
+
+    setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
+    event->ignore();
+}
+void MainWindow::dragLeaveEvent(QDragLeaveEvent *event)
+{
+    Q_UNUSED(event);
+    setDropHighlight(false);
+}
+void MainWindow::dropEvent(QDropEvent *event)
+{
+    setDropHighlight(false);
+    const QList<QUrl> urls = event->mimeData()->urls();
+    if (urls.isEmpty()) {
+        event->ignore();
+        return;
+    }
+
+    QStringList validFiles;
+    for (const QUrl &url : urls) {
+        const QString filePath = url.toLocalFile();
+        if (filePath.isEmpty()) continue;
+
+        bool isSupported = filePath.endsWith(".tps", Qt::CaseInsensitive)
+                || filePath.endsWith(".aek", Qt::CaseInsensitive)
+                || filePath.endsWith(".amp", Qt::CaseInsensitive)
+                || !QImageReader::imageFormat(filePath).isEmpty();
+        if (isSupported) {
+            validFiles.append(filePath);
+        }
+    }
+
+    if (validFiles.isEmpty()) {
+        setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
+        event->ignore();
+        return;
+    }
+
+    handleSelectedFiles(validFiles);
+    event->acceptProposedAction();
+}
+void MainWindow::hideAnalysisTabs()
+{
+    if (!m_tabWidget) return;
+    if (m_tabWidget->currentIndex() == 2 || m_tabWidget->currentIndex() == 3) {
+        m_tabWidget->setCurrentIndex(0);
+    }
+    m_tabWidget->setTabVisible(2, false);
+    m_tabWidget->setTabVisible(3, false);
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    if (m_pixmapItem && m_fitToWindow) {
+        resetZoom();
+    } else if (!m_pixmapItem && m_placeholderPixmapItem) {
+        fitPlaceholderImage();
+    }
+    if (m_tabWidget && m_tabWidget->currentIndex() == 2) {
+        fitResultsTablesToSplitter();
+    }
+    updateCanvasNavButtons();
+    updateBottomConsoleContext();
+}
+
+void MainWindow::updateZoomActions()
+{
+    bool onBreedsTab = (m_tabWidget && m_tabWidget->currentIndex() == 1);
+    bool hasImage = !onBreedsTab && (m_pixmapItem != nullptr);
+
+    if (m_openAct) m_openAct->setEnabled(!onBreedsTab);
+    if (m_zoomMenu) m_zoomMenu->setEnabled(hasImage);
+    if (m_radiusMenu) m_radiusMenu->setEnabled(hasImage);
+    if (m_fontMenu) m_fontMenu->setEnabled(hasImage);
+    if (m_cursorMenu) m_cursorMenu->setEnabled(hasImage);
+
+    double minScale = 0.05;
+    if (hasImage && m_view) {
+        QRectF imgRect = m_pixmapItem->boundingRect();
+        QSizeF vpSize = m_view->viewport()->size();
+        if (!imgRect.isEmpty() && !vpSize.isEmpty()) {
+            double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
+            minScale = qMin(fitScale, 1.0);
+        }
+    }
+
+    // Масштаб
+    if (m_zoomInAct) m_zoomInAct->setEnabled(hasImage && m_scale < 15.0);
+    if (m_zoomOutAct) m_zoomOutAct->setEnabled(hasImage && m_scale > minScale + 1e-4);
+    if (m_resetZoomAct) m_resetZoomAct->setEnabled(hasImage);
+    if (m_zoomCombo) m_zoomCombo->setEnabled(hasImage);
+
+    // Инструменты меток, настройки и калибровка DPI
+    if (m_radiusDecAct) m_radiusDecAct->setEnabled(hasImage);
+    if (m_radiusIncAct) m_radiusIncAct->setEnabled(hasImage);
+    if (m_fontDecAct) m_fontDecAct->setEnabled(hasImage);
+    if (m_fontIncAct) m_fontIncAct->setEnabled(hasImage);
+    if (m_badgeSettingsAct) m_badgeSettingsAct->setEnabled(hasImage);
+    if (m_calibrateDpiAct) m_calibrateDpiAct->setEnabled(hasImage);
+
+    // Файл и Правка
+    bool canSave = !onBreedsTab && (hasImage
+            || (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+            || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()));
+
+    if (m_saveAct) m_saveAct->setEnabled(canSave);
+    if (m_saveAsAct) m_saveAsAct->setEnabled(canSave);
+    if (m_undoAct) m_undoAct->setEnabled(hasImage && !m_undoStack.isEmpty());
+    if (m_redoAct) m_redoAct->setEnabled(hasImage && !m_redoStack.isEmpty());
+
+    // Режим и схема разметки
+    if (m_schemeCombo) m_schemeCombo->setEnabled(hasImage);
+    if (m_modeMarkAct) m_modeMarkAct->setEnabled(hasImage);
+    if (m_modePanAct) m_modePanAct->setEnabled(hasImage);
+    if (m_modeAutoAct) m_modeAutoAct->setEnabled(hasImage && m_schemeCombo && m_schemeCombo->currentIndex() > 1);
+    if (m_showTemplateAct) m_showTemplateAct->setEnabled(hasImage);
+    if (m_showBreedsAct) m_showBreedsAct->setEnabled(hasImage);
+    if (m_clearMarkersAct) m_clearMarkersAct->setEnabled(hasImage && (!m_markers.isEmpty() || !m_samples.isEmpty()));
+
+    // Вид (тема остаётся доступной везде)
+    if (m_themeLightAct) m_themeLightAct->setEnabled(!onBreedsTab);
+    if (m_themeDarkAct) m_themeDarkAct->setEnabled(!onBreedsTab);
+    if (m_themeSystemAct) m_themeSystemAct->setEnabled(!onBreedsTab);
+    if (m_disableAutoHoverAct) m_disableAutoHoverAct->setEnabled(hasImage);
+    if (m_toggleGroupListAct) m_toggleGroupListAct->setEnabled(hasImage);
+    if (m_toggleToolBarAct) m_toggleToolBarAct->setEnabled(hasImage);
+
+    // Кнопка «Начать анализ»
+    int completeSamples = 0;
+    if (!onBreedsTab) {
+        if (m_batchMode == BatchMode::Merge) {
+            completeSamples = m_lastAnalysis.valid ? m_lastAnalysis.fullGroups : 0;
+        } else if (hasImage) {
+            int wingReq = expectedWingCount();
+            bool hasProb = currentSchemeHasProboscis();
+            for (const SampleGroup &grp : m_samples) {
+                if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+                    completeSamples++;
+                }
+            }
+        } else if (!m_tpsPoints.isEmpty()) {
+            completeSamples = m_tpsPoints.size() / 8;
+        }
+    }
+    if (m_calcIndicesAct) m_calcIndicesAct->setEnabled(completeSamples >= 2);
+}
+
+
+void MainWindow::setDropHighlight(bool active)
+{
+    if (!m_view) return;
+    if (active) {
+        m_view->setStyleSheet("QGraphicsView { border: 2px dashed #0078D7; background-color: rgba(0, 120, 215, 0.08); }");
+    } else {
+        m_view->setStyleSheet("border: none;");
+    }
+}
+void MainWindow::openSettingsDialog()
+{
+    struct SettingsSnapshot {
+        int markerRadius, markerFontSize, markerOffsetX, markerOffsetY, markerShape;
+        double markerPenWidth;
+        QColor markerNormalColor, markerSelectedColor, markerNormalTextColor, markerSelectedTextColor;
+
+        int wingShape, wingRadius, wingFontSize, wingOpacity, wingOffsetX, wingOffsetY;
+        QColor wingFillColor, wingBorderColor, wingTextColor;
+
+        int probShape, probRadius, probFontSize, probOpacity, probPosPercent, probOffsetX, probOffsetY;
+        QColor probFillColor, probBorderColor, probTextColor;
+        bool keepZoomPointAtEdges;
+        bool autoDetectDpi;
+        double manualDpiX, manualDpiY;
+        int autosaveIntervalSec;
+        bool autosaveDisabled;
+
+    };
+
+    SettingsSnapshot backup = {
+        m_markerRadius, m_markerFontSize, m_markerOffsetX, m_markerOffsetY, m_markerShape,
+        m_markerPenWidth,
+        m_markerNormalColor, m_markerSelectedColor, m_markerNormalTextColor, m_markerSelectedTextColor,
+
+        m_wingBadgeShape, m_wingBadgeRadius, m_wingBadgeFontSize, m_wingBadgeOpacity, m_wingBadgeOffsetX, m_wingBadgeOffsetY,
+        m_wingBadgeFillColor, m_wingBadgeBorderColor, m_wingBadgeTextColor,
+
+        m_probBadgeShape, m_probBadgeRadius, m_probBadgeFontSize, m_probBadgeOpacity, m_probPosPercent, m_probBadgeOffsetX, m_probBadgeOffsetY,
+        m_probBadgeFillColor, m_probBadgeBorderColor, m_probBadgeTextColor,m_keepZoomPointAtEdges,
+
+        m_autoDetectDpi, m_manualDpiX, m_manualDpiY,
+        m_autosaveIntervalSec, m_autosaveDisabled
+    };
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Настройки");
+    dlg.setMinimumWidth(760);
+
+    auto *rootLayout = new QVBoxLayout(&dlg);
+    rootLayout->setSpacing(12);
+    rootLayout->setContentsMargins(14, 14, 14, 14);
+
+    auto *topGrid = new QGridLayout();
+    topGrid->setSpacing(12);
+
+    auto makeColorBtn = [&](QColor &targetColor, const QString &title) -> QPushButton * {
+        auto *btn = new QPushButton(&dlg);
+        btn->setMinimumSize(70, 24);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setToolTip(title + " (нажмите ЛКМ для выбора цвета)");
+        auto refresh = [btn](const QColor &c) {
+            btn->setText("");
+            btn->setStyleSheet(QString(
+                                   "QPushButton { background-color: %1; border: 1px solid #777777; border-radius: 3px; }"
+                                   "QPushButton:hover { border: 1px solid #0078D7; }"
+                                   ).arg(c.name()));
+        };
+        refresh(targetColor);
+        connect(btn, &QPushButton::clicked, &dlg, [&, title, refresh]() {
+            QColor c = QColorDialog::getColor(targetColor, &dlg, title);
+            if (c.isValid()) {
+                targetColor = c;
+                refresh(c);
+                applyMarkerSettings();
+                updateSampleBadges();
+            }
+        });
+        return btn;
+    };
+
+
+    // 1. Группа: Настройки вида и положения меток
+    auto *markerGroup = new QGroupBox("Настройки вида и положения меток", &dlg);
+    auto *markerGrid = new QGridLayout(markerGroup);
+    markerGrid->setSpacing(8);
+
+    auto *mShapeCombo = new QComboBox(markerGroup);
+    mShapeCombo->addItem("Окружность");
+    mShapeCombo->addItem("Круг");
+    mShapeCombo->setCurrentIndex(m_markerShape);
+
+    auto *mPenWidthSpin = new QDoubleSpinBox(markerGroup);
+    mPenWidthSpin->setRange(0.5, 15.0);
+    mPenWidthSpin->setSingleStep(0.5);
+    mPenWidthSpin->setDecimals(1);
+    mPenWidthSpin->setSuffix(" px");
+    mPenWidthSpin->setValue(m_markerPenWidth);
+    mPenWidthSpin->setEnabled(m_markerShape == 0);
+
+    auto *mRadiusSpin = new QSpinBox(markerGroup);
+    mRadiusSpin->setRange(2, 100);
+    mRadiusSpin->setSuffix(" px");
+    mRadiusSpin->setValue(m_markerRadius);
+
+    auto *mFontSpin = new QSpinBox(markerGroup);
+    mFontSpin->setRange(6, 72);
+    mFontSpin->setSuffix(" pt");
+    mFontSpin->setValue(m_markerFontSize);
+
+    auto *mOffXSpin = new QSpinBox(markerGroup);
+    mOffXSpin->setRange(-200, 200);
+    mOffXSpin->setSuffix(" px");
+    mOffXSpin->setValue(m_markerOffsetX);
+
+    auto *mOffYSpin = new QSpinBox(markerGroup);
+    mOffYSpin->setRange(-200, 200);
+    mOffYSpin->setSuffix(" px");
+    mOffYSpin->setValue(m_markerOffsetY);
+
+    auto *mNormColorBtn = makeColorBtn(m_markerNormalColor, "Цвет метки (обычная)");
+    auto *mSelColorBtn  = makeColorBtn(m_markerSelectedColor, "Цвет метки (выделенная)");
+    auto *mNormTxtBtn   = makeColorBtn(m_markerNormalTextColor, "Цвет цифры метки (обычная)");
+    auto *mSelTxtBtn    = makeColorBtn(m_markerSelectedTextColor, "Цвет цифры метки (выделенная)");
+
+    int r = 0;
+    markerGrid->addWidget(new QLabel("Вид метки:", markerGroup), r, 0);
+    markerGrid->addWidget(mShapeCombo, r, 1);
+    markerGrid->addWidget(new QLabel("Толщина окружности:", markerGroup), r, 2);
+    markerGrid->addWidget(mPenWidthSpin, r++, 3);
+
+    markerGrid->addWidget(new QLabel("Размер метки (радиус):", markerGroup), r, 0);
+    markerGrid->addWidget(mRadiusSpin, r, 1);
+    markerGrid->addWidget(new QLabel("Размер цифры метки:", markerGroup), r, 2);
+    markerGrid->addWidget(mFontSpin, r++, 3);
+
+    markerGrid->addWidget(new QLabel("Смещение цифры по X:", markerGroup), r, 0);
+    markerGrid->addWidget(mOffXSpin, r, 1);
+    markerGrid->addWidget(new QLabel("Смещение цифры по Y:", markerGroup), r, 2);
+    markerGrid->addWidget(mOffYSpin, r++, 3);
+
+    markerGrid->addWidget(new QLabel("Цвет метки (обычная):", markerGroup), r, 0);
+    markerGrid->addWidget(mNormColorBtn, r, 1);
+    markerGrid->addWidget(new QLabel("Цвет метки (выделенная):", markerGroup), r, 2);
+    markerGrid->addWidget(mSelColorBtn, r++, 3);
+
+    markerGrid->addWidget(new QLabel("Цвет цифры (обычная):", markerGroup), r, 0);
+    markerGrid->addWidget(mNormTxtBtn, r, 1);
+    markerGrid->addWidget(new QLabel("Цвет цифры (выделенная):", markerGroup), r, 2);
+    markerGrid->addWidget(mSelTxtBtn, r++, 3);
+
+    topGrid->addWidget(markerGroup, 0, 0, 1, 2);
+
+    // 2. Группа: Настройки нумерации крыльев
+    auto *wingGroup = new QGroupBox("Настройки нумерации крыльев", &dlg);
+    auto *wingGrid = new QGridLayout(wingGroup);
+    wingGrid->setSpacing(8);
+
+    auto *wShapeCombo = new QComboBox(wingGroup);
+    wShapeCombo->addItem("Правильный шестиугольник");
+    wShapeCombo->addItem("Круг");
+    wShapeCombo->setCurrentIndex(m_wingBadgeShape);
+
+    auto *wRadiusSpin = new QSpinBox(wingGroup);
+    wRadiusSpin->setRange(8, 60);
+    wRadiusSpin->setSuffix(" px");
+    wRadiusSpin->setValue(m_wingBadgeRadius);
+
+    auto *wFontSpin = new QSpinBox(wingGroup);
+    wFontSpin->setRange(6, 48);
+    wFontSpin->setSuffix(" pt");
+    wFontSpin->setValue(m_wingBadgeFontSize);
+
+    auto *wOpacitySpin = new QSpinBox(wingGroup);
+    wOpacitySpin->setRange(10, 100);
+    wOpacitySpin->setSuffix(" %");
+    wOpacitySpin->setValue(m_wingBadgeOpacity);
+
+    auto *wOffXSpin = new QSpinBox(wingGroup);
+    wOffXSpin->setRange(-300, 300);
+    wOffXSpin->setSuffix(" px");
+    wOffXSpin->setValue(m_wingBadgeOffsetX);
+
+    auto *wOffYSpin = new QSpinBox(wingGroup);
+    wOffYSpin->setRange(-300, 300);
+    wOffYSpin->setSuffix(" px");
+    wOffYSpin->setValue(m_wingBadgeOffsetY);
+
+    auto *wFillBtn   = makeColorBtn(m_wingBadgeFillColor, "Крыло: цвет заливки");
+    auto *wBorderBtn = makeColorBtn(m_wingBadgeBorderColor, "Крыло: цвет рамки");
+    auto *wTextBtn   = makeColorBtn(m_wingBadgeTextColor, "Крыло: цвет цифры");
+
+    r = 0;
+    wingGrid->addWidget(new QLabel("Форма значка:", wingGroup), r, 0);
+    wingGrid->addWidget(wShapeCombo, r++, 1);
+    wingGrid->addWidget(new QLabel("Размер (радиус):", wingGroup), r, 0);
+    wingGrid->addWidget(wRadiusSpin, r++, 1);
+    wingGrid->addWidget(new QLabel("Размер цифры:", wingGroup), r, 0);
+    wingGrid->addWidget(wFontSpin, r++, 1);
+    wingGrid->addWidget(new QLabel("Непрозрачность:", wingGroup), r, 0);
+    wingGrid->addWidget(wOpacitySpin, r++, 1);
+    wingGrid->addWidget(new QLabel("Цвет заливки:", wingGroup), r, 0);
+    wingGrid->addWidget(wFillBtn, r++, 1);
+    wingGrid->addWidget(new QLabel("Цвет рамки:", wingGroup), r, 0);
+    wingGrid->addWidget(wBorderBtn, r++, 1);
+    wingGrid->addWidget(new QLabel("Цвет цифры:", wingGroup), r, 0);
+    wingGrid->addWidget(wTextBtn, r++, 1);
+    wingGrid->addWidget(new QLabel("Смещение по X:", wingGroup), r, 0);
+    wingGrid->addWidget(wOffXSpin, r++, 1);
+    wingGrid->addWidget(new QLabel("Смещение по Y:", wingGroup), r, 0);
+    wingGrid->addWidget(wOffYSpin, r++, 1);
+    wingGrid->setRowStretch(r, 1);
+
+    topGrid->addWidget(wingGroup, 1, 0);
+
+    // 3. Группа: Настройки нумерации хоботков
+    auto *probGroup = new QGroupBox("Настройки нумерации хоботков", &dlg);
+    auto *probGrid = new QGridLayout(probGroup);
+    probGrid->setSpacing(8);
+
+    auto *pShapeCombo = new QComboBox(probGroup);
+    pShapeCombo->addItem("Правильный шестиугольник");
+    pShapeCombo->addItem("Круг");
+    pShapeCombo->setCurrentIndex(m_probBadgeShape);
+
+    auto *pRadiusSpin = new QSpinBox(probGroup);
+    pRadiusSpin->setRange(8, 60);
+    pRadiusSpin->setSuffix(" px");
+    pRadiusSpin->setValue(m_probBadgeRadius);
+
+    auto *pFontSpin = new QSpinBox(probGroup);
+    pFontSpin->setRange(6, 48);
+    pFontSpin->setSuffix(" pt");
+    pFontSpin->setValue(m_probBadgeFontSize);
+
+    auto *pOpacitySpin = new QSpinBox(probGroup);
+    pOpacitySpin->setRange(10, 100);
+    pOpacitySpin->setSuffix(" %");
+    pOpacitySpin->setValue(m_probBadgeOpacity);
+
+    auto *pPosSpin = new QSpinBox(probGroup);
+    pPosSpin->setRange(0, 100);
+    pPosSpin->setSuffix(" %");
+    pPosSpin->setValue(m_probPosPercent);
+
+    auto *pOffXSpin = new QSpinBox(probGroup);
+    pOffXSpin->setRange(-300, 300);
+    pOffXSpin->setSuffix(" px");
+    pOffXSpin->setValue(m_probBadgeOffsetX);
+
+    auto *pOffYSpin = new QSpinBox(probGroup);
+    pOffYSpin->setRange(-300, 300);
+    pOffYSpin->setSuffix(" px");
+    pOffYSpin->setValue(m_probBadgeOffsetY);
+
+    auto *pFillBtn   = makeColorBtn(m_probBadgeFillColor, "Хоботок: цвет заливки");
+    auto *pBorderBtn = makeColorBtn(m_probBadgeBorderColor, "Хоботок: цвет рамки");
+    auto *pTextBtn   = makeColorBtn(m_probBadgeTextColor, "Хоботок: цвет цифры");
+    r = 0;
+    probGrid->addWidget(new QLabel("Форма значка:", probGroup), r, 0);
+    probGrid->addWidget(pShapeCombo, r++, 1);
+    probGrid->addWidget(new QLabel("Размер (радиус):", probGroup), r, 0);
+    probGrid->addWidget(pRadiusSpin, r++, 1);
+    probGrid->addWidget(new QLabel("Размер цифры:", probGroup), r, 0);
+    probGrid->addWidget(pFontSpin, r++, 1);
+    probGrid->addWidget(new QLabel("Непрозрачность:", probGroup), r, 0);
+    probGrid->addWidget(pOpacitySpin, r++, 1);
+    probGrid->addWidget(new QLabel("Цвет заливки:", probGroup), r, 0);
+    probGrid->addWidget(pFillBtn, r++, 1);
+    probGrid->addWidget(new QLabel("Цвет рамки:", probGroup), r, 0);
+    probGrid->addWidget(pBorderBtn, r++, 1);
+    probGrid->addWidget(new QLabel("Цвет цифры:", probGroup), r, 0);
+    probGrid->addWidget(pTextBtn, r++, 1);
+    probGrid->addWidget(new QLabel("Положение от т.9:", probGroup), r, 0);
+    probGrid->addWidget(pPosSpin, r++, 1);
+    probGrid->addWidget(new QLabel("Смещение по X:", probGroup), r, 0);
+    probGrid->addWidget(pOffXSpin, r++, 1);
+    probGrid->addWidget(new QLabel("Смещение по Y:", probGroup), r, 0);
+    probGrid->addWidget(pOffYSpin, r++, 1);
+    topGrid->addWidget(probGroup, 1, 1);
+    // 4. Группа: Разрешение сканера
+    auto *dpiGroup = new QGroupBox("Разрешение сканера", &dlg);
+    auto *dpiLayout = new QHBoxLayout(dpiGroup);
+    dpiLayout->setSpacing(12);
+    auto *autoDpiCheck = new QCheckBox("Автоопределение разрешения", dpiGroup);
+    autoDpiCheck->setChecked(m_autoDetectDpi);
+    auto *dpiXSpin = new QDoubleSpinBox(dpiGroup);
+    dpiXSpin->setRange(10.0, 50000.0);
+    dpiXSpin->setDecimals(1);
+    dpiXSpin->setSuffix(" dpi");
+    dpiXSpin->setValue(m_manualDpiX);
+    dpiXSpin->setEnabled(!m_autoDetectDpi);
+    auto *dpiYSpin = new QDoubleSpinBox(dpiGroup);
+    dpiYSpin->setRange(10.0, 50000.0);
+    dpiYSpin->setDecimals(1);
+    dpiYSpin->setSuffix(" dpi");
+    dpiYSpin->setValue(m_manualDpiY);
+    dpiYSpin->setEnabled(!m_autoDetectDpi
+                         );
+    auto *lblDpiX = new QLabel("По X:", dpiGroup);
+    auto *lblDpiY = new QLabel("По Y:", dpiGroup);
+    lblDpiX->setEnabled(!m_autoDetectDpi);
+    lblDpiY->setEnabled(!m_autoDetectDpi);
+    dpiLayout->addWidget(autoDpiCheck);
+    dpiLayout->addStretch();
+    dpiLayout->addWidget(lblDpiX);
+    dpiLayout->addWidget(dpiXSpin);
+    dpiLayout->addWidget(lblDpiY);
+    dpiLayout->addWidget(dpiYSpin);
+    topGrid->addWidget(dpiGroup, 2, 0, 1, 2);
+    // 5. Группа: Поведение масштабирования
+        auto *zoomGroup = new QGroupBox("Поведение масштабирования", &dlg);
+        auto *zoomLayout = new QVBoxLayout(zoomGroup);
+        auto *keepZoomPtCheck = new QCheckBox("Удерживать точку под курсором при уменьшении масштаба (допускаются поля по краям)", zoomGroup);
+        keepZoomPtCheck->setChecked(m_keepZoomPointAtEdges);
+        zoomLayout->addWidget(keepZoomPtCheck);
+        topGrid->addWidget(zoomGroup, 3, 0, 1, 2);
+        // 6. Группа: Интервал автосохранения, секунд
+        auto *autosaveGroup = new QGroupBox("Интервал автосохранения, секунд", &dlg);
+        auto *autosaveLayout = new QHBoxLayout(autosaveGroup);
+        autosaveLayout->setSpacing(12);
+
+        auto *autosaveSpin = new QSpinBox(autosaveGroup);
+        autosaveSpin->setRange(5, 3600);
+        autosaveSpin->setSuffix(" сек");
+        autosaveSpin->setValue(m_autosaveIntervalSec);
+        autosaveSpin->setEnabled(!m_autosaveDisabled);
+
+        auto *disableAutosaveCheck = new QCheckBox("Отключить автосохранение", autosaveGroup);
+        disableAutosaveCheck->setChecked(m_autosaveDisabled);
+
+        autosaveLayout->addWidget(new QLabel("Интервал:", autosaveGroup));
+        autosaveLayout->addWidget(autosaveSpin);
+        autosaveLayout->addStretch();
+        autosaveLayout->addWidget(disableAutosaveCheck);
+        topGrid->addWidget(autosaveGroup, 4, 0, 1, 2);
+
+    rootLayout->addLayout(topGrid);
+    auto syncAndPreview = [&]() {
+        m_markerShape = mShapeCombo->currentIndex();
+        mPenWidthSpin->setEnabled(m_markerShape == 0);
+        m_markerPenWidth = mPenWidthSpin->value();
+        m_markerRadius = mRadiusSpin->value();
+        m_markerFontSize = mFontSpin->value();
+        m_markerOffsetX = mOffXSpin->value();
+        m_markerOffsetY = mOffYSpin->value();
+        m_wingBadgeShape = wShapeCombo->currentIndex();
+        m_wingBadgeRadius = wRadiusSpin->value();
+        m_wingBadgeFontSize = wFontSpin->value();
+        m_wingBadgeOpacity = wOpacitySpin->value();
+        m_wingBadgeOffsetX = wOffXSpin->value();
+        m_wingBadgeOffsetY = wOffYSpin->value();
+        m_probBadgeShape = pShapeCombo->currentIndex();
+        m_probBadgeRadius = pRadiusSpin->value();
+        m_probBadgeFontSize = pFontSpin->value();
+        m_probBadgeOpacity = pOpacitySpin->value();
+        m_probPosPercent = pPosSpin->value();
+        m_probBadgeOffsetX = pOffXSpin->value();
+        m_probBadgeOffsetY = pOffYSpin->value();
+        m_autoDetectDpi = autoDpiCheck->isChecked();
+        bool manualEnabled = !m_autoDetectDpi;
+        lblDpiX->setEnabled(manualEnabled);
+        dpiXSpin->setEnabled(manualEnabled);
+        lblDpiY->setEnabled(manualEnabled);
+        dpiYSpin->setEnabled(manualEnabled);
+        m_manualDpiX = dpiXSpin->value();
+        m_manualDpiY = dpiYSpin->value();
+        m_keepZoomPointAtEdges = keepZoomPtCheck->isChecked();
+        applyMarkerSettings();
+        updateSampleBadges();
+        applyEffectiveDpi();
+        m_autosaveDisabled = disableAutosaveCheck->isChecked();
+        autosaveSpin->setEnabled(!m_autosaveDisabled);
+        m_autosaveIntervalSec = autosaveSpin->value();
+        updateAutosaveTimer();
+        if (!m_autosaveDisabled && m_currentFileDirty && m_autosaveTimer) {
+            m_autosaveTimer->start(qMax(5, m_autosaveIntervalSec) * 1000);
+        }
+
+    };
+    connect(keepZoomPtCheck, &QCheckBox::toggled, &dlg, syncAndPreview);
+    connect(mShapeCombo, &QComboBox::currentIndexChanged, &dlg, syncAndPreview);
+    connect(mPenWidthSpin, &QDoubleSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(mRadiusSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(mFontSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(mOffXSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(mOffYSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(wShapeCombo, &QComboBox::currentIndexChanged, &dlg, syncAndPreview);
+    connect(wRadiusSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(wFontSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(wOpacitySpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(wOffXSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(wOffYSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pShapeCombo, &QComboBox::currentIndexChanged, &dlg, syncAndPreview);
+    connect(pRadiusSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pFontSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pOpacitySpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pPosSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pOffXSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(pOffYSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(autoDpiCheck, &QCheckBox::toggled, &dlg, syncAndPreview);
+    connect(dpiXSpin, &QDoubleSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(dpiYSpin, &QDoubleSpinBox::valueChanged, &dlg, syncAndPreview);
+    connect(disableAutosaveCheck, &QCheckBox::toggled, &dlg, syncAndPreview);
+    connect(autosaveSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
+
+    auto *btnLayout = new QHBoxLayout();
+    auto *resetBtn  = new QPushButton("Сброс", &dlg);
+    auto *saveBtn   = new QPushButton("Сохранить", &dlg);
+    auto *cancelBtn = new QPushButton("Отменить", &dlg);
+    saveBtn->setDefault(true);
+    btnLayout->addWidget(resetBtn);
+    btnLayout->addStretch();
+    btnLayout->addWidget(saveBtn);
+    btnLayout->addWidget(cancelBtn);
+    rootLayout->addLayout(btnLayout);
+    auto refreshColorButtonStyle = [](QPushButton *b, const QColor &c) {
+        b->setText("");
+        b->setStyleSheet(QString(
+                             "QPushButton { background-color: %1; border: 1px solid #777777; border-radius: 3px; }"
+                             "QPushButton:hover { border: 1px solid #0078D7; }"
+                             ).arg(c.name()));
+    };
+
+    connect(resetBtn, &QPushButton::clicked, &dlg, [&]() {
+        auto ans = QMessageBox::question(
+                    &dlg,
+                    "Сброс настроек",
+                    "Вы действительно хотите сбросить все настройки меток, нумерации и разрешения сканера на значения по умолчанию?",
+                    QMessageBox::Yes | QMessageBox::No,
+                    QMessageBox::No
+                    );
+        if (ans != QMessageBox::Yes) return;
+        mShapeCombo->setCurrentIndex(0);
+        mPenWidthSpin->setValue(2.0);
+        mRadiusSpin->setValue(10);
+        mFontSpin->setValue(14);
+        mOffXSpin->setValue(12);
+        mOffYSpin->setValue(-20);
+        m_markerNormalColor = Qt::red;
+        m_markerSelectedColor = QColor("#0078D7");
+        m_markerNormalTextColor = Qt::red;
+        m_markerSelectedTextColor = QColor("#0078D7");
+        refreshColorButtonStyle(mNormColorBtn, m_markerNormalColor);
+        refreshColorButtonStyle(mSelColorBtn, m_markerSelectedColor);
+        refreshColorButtonStyle(mNormTxtBtn, m_markerNormalTextColor);
+        refreshColorButtonStyle(mSelTxtBtn, m_markerSelectedTextColor);
+        wShapeCombo->setCurrentIndex(0);
+        wRadiusSpin->setValue(16);
+        wFontSpin->setValue(12);
+        wOpacitySpin->setValue(100);
+        wOffXSpin->setValue(0);
+        wOffYSpin->setValue(0);
+        m_wingBadgeFillColor = QColor("#FFD54F");
+        m_wingBadgeBorderColor = QColor("#222222");
+        m_wingBadgeTextColor = QColor("#111111");
+        refreshColorButtonStyle(wFillBtn, m_wingBadgeFillColor);
+        refreshColorButtonStyle(wBorderBtn, m_wingBadgeBorderColor);
+        refreshColorButtonStyle(wTextBtn, m_wingBadgeTextColor);
+        pShapeCombo->setCurrentIndex(0);
+        pRadiusSpin->setValue(16);
+        pFontSpin->setValue(12);
+        pOpacitySpin->setValue(100);
+        pPosSpin->setValue(75);
+        pOffXSpin->setValue(0);
+        pOffYSpin->setValue(0);
+        m_probBadgeFillColor = QColor("#FFD54F");
+        m_probBadgeBorderColor = QColor("#222222");
+        m_probBadgeTextColor = QColor("#111111");
+        refreshColorButtonStyle(pFillBtn, m_probBadgeFillColor);
+        refreshColorButtonStyle(pBorderBtn, m_probBadgeBorderColor);
+        refreshColorButtonStyle(pTextBtn, m_probBadgeTextColor);
+        autoDpiCheck->setChecked(true);
+        dpiXSpin->setValue(600.0);
+        dpiYSpin->setValue(600.0);
+        keepZoomPtCheck->setChecked(true);
+        disableAutosaveCheck->setChecked(false);
+        autosaveSpin->setValue(60);
+
+        syncAndPreview();
+    });
+    connect(saveBtn, &QPushButton::clicked, &dlg, [&]() {
+        syncAndPreview();
+        saveSettings();
+        dlg.accept();
+    });
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) {
+        m_autosaveIntervalSec = backup.autosaveIntervalSec;
+        m_autosaveDisabled = backup.autosaveDisabled;
+        updateAutosaveTimer();
+        if (!m_autosaveDisabled && m_currentFileDirty && m_autosaveTimer) {
+            m_autosaveTimer->start(qMax(5, m_autosaveIntervalSec) * 1000);
+        }
+
+        m_markerRadius = backup.markerRadius;
+        m_markerFontSize = backup.markerFontSize;
+        m_markerOffsetX = backup.markerOffsetX;
+        m_markerOffsetY = backup.markerOffsetY;
+        m_markerShape = backup.markerShape;
+        m_markerPenWidth = backup.markerPenWidth;
+        m_markerNormalColor = backup.markerNormalColor;
+        m_markerSelectedColor = backup.markerSelectedColor;
+        m_markerNormalTextColor = backup.markerNormalTextColor;
+        m_markerSelectedTextColor = backup.markerSelectedTextColor;
+        m_wingBadgeShape = backup.wingShape;
+        m_wingBadgeRadius = backup.wingRadius;
+        m_wingBadgeFontSize = backup.wingFontSize;
+        m_wingBadgeOpacity = backup.wingOpacity;
+        m_wingBadgeOffsetX = backup.wingOffsetX;
+        m_wingBadgeOffsetY = backup.wingOffsetY;
+        m_wingBadgeFillColor = backup.wingFillColor;
+        m_wingBadgeBorderColor = backup.wingBorderColor;
+        m_wingBadgeTextColor = backup.wingTextColor;
+        m_probBadgeShape = backup.probShape;
+        m_probBadgeRadius = backup.probRadius;
+        m_probBadgeFontSize = backup.probFontSize;
+        m_probBadgeOpacity = backup.probOpacity;
+        m_probPosPercent = backup.probPosPercent;
+        m_probBadgeOffsetX = backup.probOffsetX;
+        m_probBadgeOffsetY = backup.probOffsetY;
+        m_probBadgeFillColor = backup.probFillColor;
+        m_probBadgeBorderColor = backup.probBorderColor;
+        m_probBadgeTextColor = backup.probTextColor;
+        m_autoDetectDpi = backup.autoDetectDpi;
+               m_manualDpiX = backup.manualDpiX;
+               m_manualDpiY = backup.manualDpiY;
+               m_keepZoomPointAtEdges = backup.keepZoomPointAtEdges;
+               applyMarkerSettings();
+               updateSampleBadges();
+               applyEffectiveDpi();
+
+    }
+
+}
+int MainWindow::expectedWingCount() const
+{
+    int idx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    if (idx == 0 || idx == 1) return 3;
+    if (idx == 2 || idx == 3) return 7;
+    return 8;
+}
+bool MainWindow::currentSchemeHasProboscis() const
+{
+    int idx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    return (idx == 1 || idx == 3 || idx == 5);
+}
+void MainWindow::sortSamplesSpatially()
+{
+    if (m_samples.size() < 2) return;
+    auto sampleAnchor = [](const SampleGroup &grp) -> QPointF {
+        QPointF sum(0.0, 0.0);
+        int cnt = 0;
+        for (MarkerItem *m : grp.wingMarkers) {
+            if (m) { sum += m->pos(); ++cnt; }
+        }
+        if (cnt > 0) return sum / cnt;
+        for (MarkerItem *m : grp.probMarkers) {
+            if (m) { sum += m->pos(); ++cnt; }
+        }
+        if (cnt > 0) return sum / cnt;
+        if (grp.hasLastWingPos) return grp.lastWingBadgePos;
+        return QPointF(0.0, 0.0);
+    };
+    double avgSpanX = 0.0;
+    int spanSamples = 0;
+    for (const SampleGroup &grp : m_samples) {
+        double minX = 1e18, maxX = -1e18;
+        int c = 0;
+        for (MarkerItem *m : grp.wingMarkers) {
+            if (m) {
+                minX = qMin(minX, m->pos().x());
+                maxX = qMax(maxX, m->pos().x());
+                ++c;
+            }
+        }
+        if (c >= 2 && (maxX - minX) > 20.0) {
+            avgSpanX += (maxX - minX);
+            ++spanSamples;
+        }
+    }
+    double colThresholdX = (spanSamples > 0) ? qMax(180.0, (avgSpanX / spanSamples) * 1.4) : 350.0;
+    std::stable_sort(m_samples.begin(), m_samples.end(), [&](const SampleGroup &a, const SampleGroup &b) {
+        QPointF pa = sampleAnchor(a);
+        QPointF pb = sampleAnchor(b);
+        if (qAbs(pa.x() - pb.x()) > colThresholdX) {
+            return pa.x() < pb.x();
+        }
+        return pa.y() < pb.y();
+    });
+    updateSampleContours();
+}
+void MainWindow::rebuildMarkerNumbers()
+{
+    m_markers.clear();
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    int step = wingReq + (hasProb ? 2 : 0);
+    int sampleOffset = (m_batchMode == BatchMode::Merge && m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
+            ? m_mergedPages[m_currentMergedPageIdx].startSampleIndex
+            : 0;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        SampleGroup &grp = m_samples[s];
+        ensureSampleSlots(grp);
+        int baseNum = (sampleOffset + s) * step;
+
+        for (int i = 0; i < grp.wingMarkers.size(); ++i) {
+            MarkerItem *m = grp.wingMarkers[i];
+            if (m) {
+                m->setNumber(baseNum + i + 1);
+                m_markers.append(m);
+            }
+        }
+        for (int j = 0; j < grp.probMarkers.size(); ++j) {
+            MarkerItem *m = grp.probMarkers[j];
+            if (m) {
+                m->setNumber(baseNum + wingReq + j + 1);
+                m_markers.append(m);
+            }
+        }
+    }
+    applyMarkerSettings();
+}
+bool MainWindow::isSampleIncomplete(int sampleIdx) const
+{
+    if (sampleIdx < 0 || sampleIdx >= m_samples.size()) return false;
+    const SampleGroup &grp = m_samples[sampleIdx];
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    int activeW = grp.activeWingCount();
+    int activeP = grp.activeProbCount();
+    bool partialWing = (activeW > 0 && activeW < wingReq);
+    bool partialProb = hasProb && (activeP < 2) && (activeW > 0 || activeP > 0);
+    return partialWing || partialProb;
+}
+
+void MainWindow::ensureSampleSlots(SampleGroup &grp) const
+{
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    if (grp.wingMarkers.size() != wingReq) {
+        grp.wingMarkers.resize(wingReq, nullptr);
+    }
+    int probReq = hasProb ? 2 : 0;
+    if (grp.probMarkers.size() != probReq) {
+        grp.probMarkers.resize(probReq, nullptr);
+    }
+}
+int MainWindow::findBestMissingSlot(int sampleIdx, const QPointF &scenePos, bool &outIsWing) const
+{
+    outIsWing = true;
+    if (sampleIdx < 0 || sampleIdx >= m_samples.size()) return -1;
+    const SampleGroup &grp = m_samples[sampleIdx];
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    QVector<int> missingWing;
+    for (int i = 0; i < grp.wingMarkers.size(); ++i) {
+        if (!grp.wingMarkers[i]) missingWing.append(i);
+    }
+    QVector<int> missingProb;
+    if (hasProb) {
+        for (int j = 0; j < grp.probMarkers.size(); ++j) {
+            if (!grp.probMarkers[j]) missingProb.append(j);
+        }
+    }
+    if (missingWing.isEmpty() && missingProb.isEmpty()) return -1;
+    if (!missingWing.isEmpty()) {
+        outIsWing = true;
+        if (missingWing.size() == 1) return missingWing.first();
+        static const double uAll[8] = { 0.0000, 1.0000, 0.4155, 0.3400, 0.4165, 0.5615, 0.6475, 0.4850 };
+        static const double vAll[8] = { 0.0000, 0.0000, 0.0725, 0.0850, 0.2585, 0.3285, 0.3125, 0.5450 };
+        auto refUV = [&](int slotIdx) -> QPointF {
+            if (wingReq == 3) {
+                int map3[3] = { 4, 5, 6 };
+                return QPointF(uAll[map3[slotIdx]], vAll[map3[slotIdx]]);
+            } else if (wingReq == 7) {
+                int map7[7] = { 0, 1, 2, 4, 5, 6, 7 };
+                return QPointF(uAll[map7[slotIdx]], vAll[map7[slotIdx]]);
+            }
+            return QPointF(uAll[slotIdx], vAll[slotIdx]);
+        };
+        QVector<QPointF> knownScene;
+        QVector<QPointF> knownRef;
+        for (int i = 0; i < grp.wingMarkers.size(); ++i) {
+            if (grp.wingMarkers[i]) {
+                knownScene.append(grp.wingMarkers[i]->pos());
+                knownRef.append(refUV(i));
+            }
+        }
+        if (knownScene.size() >= 2) {
+            int bestA = 0, bestB = 1;
+            double maxRefDist = -1.0;
+            for (int a = 0; a < knownRef.size(); ++a) {
+                for (int b = a + 1; b < knownRef.size(); ++b) {
+                    double d = std::hypot(knownRef[b].x() - knownRef[a].x(), knownRef[b].y() - knownRef[a].y());
+                    if (d > maxRefDist) {
+                        maxRefDist = d;
+                        bestA = a;
+                        bestB = b;
+                    }
+                }
+            }
+            if (maxRefDist > 1e-6) {
+                QPointF dRef = knownRef[bestB] - knownRef[bestA];
+                QPointF dScn = knownScene[bestB] - knownScene[bestA];
+                double scale = std::hypot(dScn.x(), dScn.y()) / maxRefDist;
+                double rot = std::atan2(dScn.y(), dScn.x()) - std::atan2(dRef.y(), dRef.x());
+                double cosR = std::cos(rot);
+                double sinR = std::sin(rot);
+                auto predictSlotPos = [&](int slotIdx) -> QPointF {
+                    QPointF rel = (refUV(slotIdx) - knownRef[bestA]) * scale;
+                    return knownScene[bestA] + QPointF(rel.x() * cosR - rel.y() * sinR,
+                                                       rel.x() * sinR + rel.y() * cosR);
+                };
+                int bestSlot = missingWing.first();
+                double bestDist = 1e18;
+                for (int slotIdx : missingWing) {
+                    QPointF est = predictSlotPos(slotIdx);
+                    double d = std::hypot(scenePos.x() - est.x(), scenePos.y() - est.y());
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestSlot = slotIdx;
+                    }
+                }
+                return bestSlot;
+            }
+        }
+        std::sort(missingWing.begin(), missingWing.end(), [&](int a, int b) {
+            return refUV(a).x() < refUV(b).x();
+        });
+        if (knownScene.size() == 1) {
+            return (scenePos.x() < knownScene[0].x()) ? missingWing.first() : missingWing.last();
+        }
+        return missingWing.first();
+    }
+    outIsWing = false;
+    if (missingProb.size() == 1) return missingProb.first();
+    if (wingReq >= 7 && grp.wingMarkers.size() >= 2 && grp.wingMarkers[0] && grp.wingMarkers[1]) {
+        QPointF p1 = grp.wingMarkers[0]->pos();
+        QPointF p2 = grp.wingMarkers[1]->pos();
+        QPointF v12 = p2 - p1;
+        double len12 = std::hypot(v12.x(), v12.y());
+        if (len12 > 5.0) {
+            double proj = QPointF::dotProduct(scenePos - p1, v12 / len12);
+            return (proj < len12 * 0.5) ? 0 : 1;
+        }
+    }
+    return 0;
+}
+void MainWindow::updateHoverContext(const QPointF &scenePos)
+{
+    if (!m_pixmapItem) return;
+    int hoveredSample = -1;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        const SampleGroup &grp = m_samples[s];
+        if ((!grp.wingContour.isEmpty() && grp.wingContour.containsPoint(scenePos, Qt::OddEvenFill)) ||
+                (!grp.probContour.isEmpty() && grp.probContour.containsPoint(scenePos, Qt::OddEvenFill))) {
+            hoveredSample = s;
+            break;
+        }
+    }
+    if (hoveredSample == -1) {
+        double wingNearRadius = (m_pxPerMmX > 0.0) ? (m_pxPerMmX * 2.8) : 140.0;
+        double bestDist = wingNearRadius;
+        for (int s = 0; s < m_samples.size(); ++s) {
+            if (!isSampleIncomplete(s)) continue;
+            const SampleGroup &grp = m_samples[s];
+            for (MarkerItem *m : grp.wingMarkers) {
+                if (!m) continue;
+                double d = std::hypot(scenePos.x() - m->pos().x(), scenePos.y() - m->pos().y());
+                if (d < bestDist) {
+                    bestDist = d;
+                    hoveredSample = s;
+                }
+            }
+            for (MarkerItem *m : grp.probMarkers) {
+                if (!m) continue;
+                double d = std::hypot(scenePos.x() - m->pos().x(), scenePos.y() - m->pos().y());
+                if (d < bestDist) {
+                    bestDist = d;
+                    hoveredSample = s;
+                }
+            }
+        }
+    }
+
+    int sampleOffset = (m_batchMode == BatchMode::Merge && m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
+            ? m_mergedPages[m_currentMergedPageIdx].startSampleIndex
+            : 0;
+
+    if (hoveredSample == -1) {
+        const QList<QGraphicsItem *> itemsAtCursor =
+                m_scene->items(scenePos, Qt::IntersectsItemShape, Qt::DescendingOrder, m_view->transform());
+        for (QGraphicsItem *item : itemsAtCursor) {
+            auto *badge = dynamic_cast<SampleBadgeItem *>(item);
+            if (!badge && item->parentItem()) {
+                badge = dynamic_cast<SampleBadgeItem *>(item->parentItem());
+            }
+            if (badge) {
+                int localIdx = (badge->number() - 1) - sampleOffset;
+                if (localIdx >= 0 && localIdx < m_samples.size()) {
+                    hoveredSample = localIdx;
+                }
+                break;
+            }
+        }
+    }
+    int globalHoveredRow = (hoveredSample >= 0) ? (sampleOffset + hoveredSample) : -1;
+    if (globalHoveredRow >= 0 && globalHoveredRow < m_groupList->count()) {
+        if (m_groupList->currentRow() != globalHoveredRow) {
+            m_groupList->setCurrentRow(globalHoveredRow);
+            m_groupList->scrollToItem(m_groupList->item(globalHoveredRow));
+        }
+    }
+
+    int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+    bool autoAllowedByScheme = (m_pixmapItem != nullptr && schemeIdx > 1);
+    bool insideIncomplete = (hoveredSample != -1 && isSampleIncomplete(hoveredSample));
+    if (insideIncomplete) {
+        m_hoveredIncompleteSample = hoveredSample;
+        if (m_modeAutoAct) {
+            m_modeAutoAct->setEnabled(false);
+        }
+        if (m_workMode == WorkMode::AutoTwoPts) {
+            m_autoModeSuppressed = true;
+            m_modeMarkAct->setChecked(true);
+            setWorkMode(WorkMode::Mark);
+        }
+        if (m_workMode == WorkMode::Mark) {
+            updateTopConsoleForSample(hoveredSample);
+        }
+    } else {
+        bool wasInsideIncomplete = (m_hoveredIncompleteSample != -1);
+        m_hoveredIncompleteSample = -1;
+        if (m_modeAutoAct) {
+            m_modeAutoAct->setEnabled(autoAllowedByScheme);
+        }
+        bool allowAutoRestore = !(m_disableAutoHoverAct && m_disableAutoHoverAct->isChecked());
+        if (m_autoModeSuppressed && autoAllowedByScheme && allowAutoRestore) {
+            m_autoModeSuppressed = false;
+            m_modeAutoAct->setChecked(true);
+            setWorkMode(WorkMode::AutoTwoPts);
+        } else if (m_workMode == WorkMode::Mark) {
+            if (hoveredSample != -1) {
+                updateTopConsoleForSample(hoveredSample);
+            } else if (wasInsideIncomplete) {
+                updateTopConsoleForSample(-1);
+            }
+        }
+    }
+
+    bool overImage = m_pixmapItem->contains(m_pixmapItem->mapFromScene(scenePos));
+    bool outsideImage = !overImage;
+    bool overComplete = overImage && isPointInsideCompletedPart(scenePos);
+
+    bool shouldInvert = false;
+    if (overImage && !overComplete && !m_cachedGrayImage.isNull()) {
+        int cx = qRound(scenePos.x());
+        int cy = qRound(scenePos.y());
+        int sumGray = 0;
+        int count = 0;
+        for (int dy = -3; dy <= 3; ++dy) {
+            int y = cy + dy;
+            if (y < 0 || y >= m_cachedGrayImage.height()) continue;
+            const uchar *line = m_cachedGrayImage.constScanLine(y);
+            for (int dx = -3; dx <= 3; ++dx) {
+                int x = cx + dx;
+                if (x < 0 || x >= m_cachedGrayImage.width()) continue;
+                sumGray += line[x];
+                ++count;
+            }
+        }
+        if (count > 0) {
+            double avgGray = static_cast<double>(sumGray) / count;
+            shouldInvert = m_cursorInverted ? (avgGray < 130.0) : (avgGray < 110.0);
+        }
+    }
+
+    if (m_cursorOverCompleteSample != overComplete
+            || m_cursorOutsideImage != outsideImage
+            || m_cursorInverted != shouldInvert) {
+        m_cursorOverCompleteSample = overComplete;
+        m_cursorOutsideImage = outsideImage;
+        m_cursorInverted = shouldInvert;
+        applyCursorStyle(m_cursorStyle);
+    }
+
+
+
+}
+void MainWindow::promptMissingDpiDialog()
+{
+    if (!m_pixmapItem) return;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Разрешение (DPI) не указано в файле");
+    dlg.resize(540, 390);
+    auto *mainLayout = new QVBoxLayout(&dlg);
+    auto *introLabel = new QLabel(
+                "В метаданных открытого изображения отсутствует информация о разрешении (DPI).\n"
+                "DPI необходим для перевода длины хоботка из пикселей в миллиметры.\n"
+                "Выберите один из способов определения DPI:",
+                &dlg
+                );
+    introLabel->setWordWrap(true);
+    mainLayout->addWidget(introLabel);
+    auto *radioCalib = new QRadioButton("1. Калибровка по эталонному отрезку на снимке (рекомендуется, точный)", &dlg);
+    auto *descCalib = new QLabel(
+                "   Вы ставите 2 точки на делениях линейки или шкалы на изображении и вводите\n"
+                "   реальную длину отрезка в миллиметрах. Программа вычислит точный DPI.",
+                &dlg
+                );
+    descCalib->setStyleSheet("color: #888888; margin-bottom: 6px;");
+    auto *radioScanner = new QRadioButton("2. Автоопределение стандартного DPI сканера (300 / 600 / 1200 / 2400 / 4800 dpi)", &dlg);
+    auto *descScanner = new QLabel(
+                "   Подходит для планшетных сканеров. По размеру первого размеченного крыла\n"
+                "   (между точками P1 и P2) программа оценит масштаб и выберет ближайший шаг сканера.",
+                &dlg
+                );
+    descScanner->setStyleSheet("color: #888888; margin-bottom: 6px;");
+    auto *radioWing = new QRadioButton("3. Приблизительная оценка по среднему размеру крыла пчелы (~2.65 мм)", &dlg);
+    auto *descWing = new QLabel(
+                "   Расчёт выполняется автоматически по отрезку P1–P2 первого размеченного крыла.\n"
+                "   Возможна погрешность ±5–10% из-за индивидуальных и породных различий размера крыла.",
+                &dlg
+                );
+    descWing->setStyleSheet("color: #888888; margin-bottom: 8px;");
+    radioCalib->setChecked(true);
+    mainLayout->addWidget(radioCalib);
+    mainLayout->addWidget(descCalib);
+    mainLayout->addWidget(radioScanner);
+    mainLayout->addWidget(descScanner);
+    mainLayout->addWidget(radioWing);
+    mainLayout->addWidget(descWing);
+    mainLayout->addStretch();
+    auto *btnLayout = new QHBoxLayout();
+    auto *applyBtn = new QPushButton("Применить выбранный метод", &dlg);
+    auto *skipBtn = new QPushButton("Пропустить (оставить без DPI)", &dlg);
+    btnLayout->addStretch();
+    btnLayout->addWidget(applyBtn);
+    btnLayout->addWidget(skipBtn);
+    mainLayout->addLayout(btnLayout);
+    connect(applyBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(skipBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) {
+        m_pendingDpiEstimateMode = 0;
+        return;
+    }
+    if (radioCalib->isChecked()) {
+        m_pendingDpiEstimateMode = 0;
+        setWorkMode(WorkMode::CalibrateDpi);
+    } else if (radioScanner->isChecked()) {
+        m_pendingDpiEstimateMode = 1;
+        estimateDpiFromFirstWing(true);
+    } else if (radioWing->isChecked()) {
+        m_pendingDpiEstimateMode = 2;
+        estimateDpiFromFirstWing(false);
+    }
+}
+void MainWindow::estimateDpiFromFirstWing(bool snapToScannerGrid)
+{
+    if (!m_pixmapItem || m_imageDpiX > 0.0) return;
+    int wingReq = expectedWingCount();
+    if (wingReq < 7) {
+        setTopConsoleText("Оценка DPI по размеру крыла доступна только для схем на 7 или 8 меток (где есть точки P1 и P2).");
+        return;
+    }
+    double distP1P2 = 0.0;
+    for (const SampleGroup &grp : m_samples) {
+        if (grp.wingMarkers.size() >= 2 && grp.wingMarkers[0] && grp.wingMarkers[1]) {
+            QPointF p1 = grp.wingMarkers[0]->pos();
+            QPointF p2 = grp.wingMarkers[1]->pos();
+            double d = std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
+            if (d > 10.0) {
+                distP1P2 = d;
+                break;
+            }
+        }
+    }
+    if (distP1P2 <= 0.0) {
+        setTopConsoleText("Разметьте первое крыло (точки P1 и P2) — DPI будет рассчитан автоматически.");
+        return;
+    }
+    const double avgP1P2Mm = 2.65;
+    double rawDpi = (distP1P2 / avgP1P2Mm) * 25.4;
+    double finalDpi = rawDpi;
+    if (snapToScannerGrid) {
+        static const double stdDpis[] = { 150.0, 200.0, 300.0, 600.0, 1200.0, 1600.0, 2400.0, 3200.0, 4800.0, 6400.0 };
+        double bestDiff = 1e18;
+        for (double cand : stdDpis) {
+            double diff = qAbs(rawDpi - cand);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                finalDpi = cand;
+            }
+        }
+    }
+    m_imageDpiX = finalDpi;
+    m_imageDpiY = finalDpi;
+    m_pxPerMmX = finalDpi / 25.4;
+    m_pxPerMmY = finalDpi / 25.4;
+    m_pendingDpiEstimateMode = 0;
+    QString activeFile = m_currentOpenedFilePath.isEmpty() ? m_currentImagePath : m_currentOpenedFilePath;
+    updateBottomConsoleFileStatus(activeFile, m_currentImagePath, true);
+    setTopConsoleText(QString("DPI определён (%1): %2 dpi (%3 px/мм)")
+                      .arg(snapToScannerGrid ? "сетка сканера" : "оценка по крылу")
+                      .arg(qRound(finalDpi))
+                      .arg(m_pxPerMmX, 0, 'f', 2));
+}
+
+//************ таблица эталонов*******************
+
+void MainWindow::initDefaultBreeds()
+{
+    m_samplePlotColor = QColor("#0000ff");
+    m_breedStandards = {
+        { "Европейская темная (среднерусская)", "Apis mellifera mellifera", 0.76, 2.16, -15.31,  0.00, 0.616, 0.923, 6.0, 6.4, QColor("#ff0000") },
+        { "Серая горная кавказская",            "Apis mellifera caucasica", 1.73, 2.75,  -2.88,  2.88, 0.704, 1.027, 6.7, 7.2, QColor("#00ff00") },
+        { "Краинская",                          "Apis mellifera carnica",   2.16, 5.67,   0.00, 12.39, 0.923, 1.420, 6.4, 6.8, QColor("#ff00ff") },
+        { "Итальянская",                        "Apis mellifera ligustica", 2.00, 3.29,   0.00,  4.81, 0.923, 1.206, 6.5, 6.7, QColor("#ffff00") }
+    };
+}
+
+void MainWindow::loadBreedsFromSettings()
+{
+    const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const QString iniPath = configDir + "/settings.ini";
+    QSettings settings(iniPath, QSettings::IniFormat);
+
+    m_samplePlotColor = QColor(settings.value("BreedsMeta/SamplePlotColor", "#0000ff").toString().trimmed());
+    if (!m_samplePlotColor.isValid()) {
+        m_samplePlotColor = QColor("#0000ff");
+    }
+
+    int count = settings.beginReadArray("BreedStandards");
+    if (count <= 0) {
+        settings.endArray();
+        initDefaultBreeds();
+        saveBreedsToSettings();
+        return;
+    }
+
+    static const char *fallbackColors[4] = { "#ff0000", "#00ff00", "#ff00ff", "#ffff00" };
+    m_breedStandards.clear();
+    for (int i = 0; i < count; ++i) {
+        settings.setArrayIndex(i);
+        BreedStandard b;
+        b.name      = settings.value("Name").toString();
+        b.latinName = settings.value("LatinName").toString();
+        b.ciMin     = settings.value("CiMin").toDouble();
+        b.ciMax     = settings.value("CiMax").toDouble();
+        b.dsaMin    = settings.value("DsaMin").toDouble();
+        b.dsaMax    = settings.value("DsaMax").toDouble();
+        b.hiMin     = settings.value("HiMin").toDouble();
+        b.hiMax     = settings.value("HiMax").toDouble();
+        b.probMin   = settings.value("ProbMin").toDouble();
+        b.probMax   = settings.value("ProbMax").toDouble();
+
+        QString defCol = (i < 4) ? fallbackColors[i] : "#00bcd4";
+        QString rawCol = settings.value("Color", defCol).toString().trimmed();
+        b.color = QColor(rawCol);
+        if (!b.color.isValid()) {
+            b.color = QColor(defCol);
+        }
+        m_breedStandards.append(b);
+    }
+    settings.endArray();
+
+}
+
+void MainWindow::saveBreedsToSettings()
+{
+    const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    QDir().mkpath(configDir);
+    const QString iniPath = configDir + "/settings.ini";
+    QSettings settings(iniPath, QSettings::IniFormat);
+
+    settings.setValue("BreedsMeta/SamplePlotColor", m_samplePlotColor.name());
+
+    settings.remove("BreedStandards");
+    settings.beginWriteArray("BreedStandards");
+    for (int i = 0; i < m_breedStandards.size(); ++i) {
+        settings.setArrayIndex(i);
+        const BreedStandard &b = m_breedStandards[i];
+        settings.setValue("Name", b.name);
+        settings.setValue("LatinName", b.latinName);
+        settings.setValue("CiMin", b.ciMin);
+        settings.setValue("CiMax", b.ciMax);
+        settings.setValue("DsaMin", b.dsaMin);
+        settings.setValue("DsaMax", b.dsaMax);
+        settings.setValue("HiMin", b.hiMin);
+        settings.setValue("HiMax", b.hiMax);
+        settings.setValue("ProbMin", b.probMin);
+        settings.setValue("ProbMax", b.probMax);
+        settings.setValue("Color", b.color.name());
+    }
+    settings.endArray();
+}
+void MainWindow::resetBreedsHintText()
+{
+    if (!m_breedsHintLabel) return;
+    m_breedsHintLabel->setText(
+        "<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+        "Для внесения изменений в таблицу эталонов пород, а также для добавления новых пород в таблицу, "
+        "вызовите контекстное меню щелкнув правой кнопкой мышки на ячейке с порядковым номером породы."
+        "</td></tr></table>"
+    );
+}
+
+void MainWindow::highlightBreedsRow(int row, const QColor &bg, const QColor &fg)
+{
+    if (!m_breedsTable || row < 2 || row >= m_breedsTable->rowCount()) return;
+    m_breedsIgnoreCellChange = true;
+    for (int c = 0; c < m_breedsTable->columnCount(); ++c) {
+        if (auto *it = m_breedsTable->item(row, c)) {
+            it->setBackground(QBrush(bg));
+            it->setForeground(QBrush(fg));
+        }
+    }
+    m_breedsIgnoreCellChange = false;
+}
+
+void MainWindow::clearBreedsRowHighlight(int row)
+{
+    if (!m_breedsTable || row < 2 || row >= m_breedsTable->rowCount()) return;
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    QColor defaultBg = isDark ? QColor(30, 30, 32) : QColor(255, 255, 255);
+    QColor defaultFg = isDark ? QColor(235, 235, 235) : QColor(20, 20, 20);
+    highlightBreedsRow(row, defaultBg, defaultFg);
+}
+
+void MainWindow::cancelBreedsOperation()
+{
+    if (m_breedsEditMode == BreedsEditMode::None) return;
+    if (!m_breedsBackupList.isEmpty()) {
+        m_breedStandards = m_breedsBackupList;
+    }
+    m_breedsEditMode = BreedsEditMode::None;
+    m_breedsActiveRow = -1;
+    m_breedsBackupList.clear();
+    resetBreedsHintText();
+    rebuildBreedsTable();
+    if (m_breedsTable) m_breedsTable->clearFocus();
+}
+
+bool MainWindow::validateBreedCell(int row, int col, const QString &rawText, double &outVal, QString &outError) const
+{
+    outVal = 0.0;
+    QString text = rawText.trimmed();
+    if (text.isEmpty() || text == ">>") {
+        outError = "Ячейка не может быть пустой!";
+        return false;
+    }
+
+    // Столбец 1: только кириллица
+    if (col == 1) {
+        static const QRegularExpression cyrRx(R"(^[А-Яа-яЁё\s\-\(\)]+$)");
+        static const QRegularExpression hasLetterRx(R"([А-Яа-яЁё])");
+        if (!cyrRx.match(text).hasMatch() || !hasLetterRx.match(text).hasMatch()) {
+            outError = "В ячейку с названием породы допускается ввод только текста кириллицей (без латинских букв и цифр)!";
+            return false;
+        }
+        return true;
+    }
+
+    // Столбец 2: только латинский текст
+    if (col == 2) {
+        static const QRegularExpression latRx(R"(^[A-Za-z\s\-\.\(\)]+$)");
+        static const QRegularExpression hasLatRx(R"([A-Za-z])");
+        if (!latRx.match(text).hasMatch() || !hasLatRx.match(text).hasMatch()) {
+            outError = "В ячейку с латинским названием допускается ввод только латинских букв (без кириллицы и цифр)!";
+            return false;
+        }
+        return true;
+    }
+
+    // Столбцы 3..10: числовые значения в пределах 1-го .. 40-го классов
+    QString numStr = text;
+    numStr.replace(',', '.');
+    bool ok = false;
+    double val = numStr.toDouble(&ok);
+    if (!ok || !std::isfinite(val)) {
+        outError = "В данную ячейку допускается ввод только числовых значений!";
+        return false;
+    }
+
+    double classMin = 0.0;
+    double classMax = 0.0;
+    QString paramName;
+
+    if (col == 3 || col == 4) {
+        classMin = 0.71;
+        classMax = 18.94;
+        paramName = "Кубитальный индекс";
+    } else if (col == 5 || col == 6) {
+        classMin = -21.29;
+        classMax = 17.28;
+        paramName = "Дискоидальное смещение";
+    } else if (col == 7 || col == 8) {
+        classMin = 0.523;
+        classMax = 1.537;
+        paramName = "Гантельный индекс";
+    } else if (col == 9 || col == 10) {
+        classMin = 5.5;
+        classMax = 8.0;
+        paramName = "Длина хоботка";
+    } else {
+        outError = "Неизвестный столбец.";
+        return false;
+    }
+
+    if (val < classMin || val > classMax) {
+        if (col == 9 || col == 10) {
+            outError = QString("Значение длины хоботка должно находиться в пределах от %1 до %2 мм!")
+                    .arg(classMin, 0, 'f', 1)
+                    .arg(classMax, 0, 'f', 1);
+        } else {
+            outError = QString("Параметр «%1»: значение не должно быть меньше значения 1-го класса (%2) и больше значения 40-го класса (%3)!")
+                    .arg(paramName)
+                    .arg(classMin)
+                    .arg(classMax);
+        }
+        return false;
+    }
+
+    bool isMinCol = (col % 2 == 1); // 3, 5, 7, 9 — столбцы min; 4, 6, 8, 10 — столбцы max
+    int pairCol = isMinCol ? (col + 1) : (col - 1);
+    if (m_breedsTable && m_breedsTable->item(row, pairCol)) {
+        QString pairStr = m_breedsTable->item(row, pairCol)->text().trimmed().replace(',', '.');
+        bool pairOk = false;
+        double pairVal = pairStr.toDouble(&pairOk);
+        if (pairOk && std::isfinite(pairVal)) {
+            if (isMinCol && val >= pairVal) {
+                outError = QString("Значение в ячейке min (%1) не должно быть больше или равно значению в ячейке max (%2)!")
+                        .arg(val).arg(pairVal);
+                return false;
+            }
+            if (!isMinCol && val <= pairVal) {
+                outError = QString("Значение в ячейке max (%1) не должно быть меньше или равно значению в ячейке min (%2)!")
+                        .arg(val).arg(pairVal);
+                return false;
+            }
+        }
+    }
+
+    outVal = val;
+    return true;
+}
+
+void MainWindow::finishInsertNewBreed(int row)
+{
+    int breedIdx = row - 2;
+    if (breedIdx < 0 || breedIdx >= m_breedStandards.size()) return;
+
+    auto isAchromaticColor = [](const QColor &c) -> bool {
+        int maxC = qMax(c.red(), qMax(c.green(), c.blue()));
+        int minC = qMin(c.red(), qMin(c.green(), c.blue()));
+        return (maxC - minC) < 42;
+    };
+    while (true) {
+        QColor chosenColor = QColorDialog::getColor(m_breedStandards[breedIdx].color, this, "Выберите цвет новой породы на графиках");
+        if (!chosenColor.isValid()) {
+            break;
+        }
+        if (isAchromaticColor(chosenColor)) {
+            QMessageBox::warning(
+                this,
+                "Недопустимый цвет",
+                "Белый, чёрный и оттенки серого зарезервированы для оформления сетки, осей "
+                "и границ доверительного интервала (95%).\n\nПожалуйста, выберите цветной оттенок."
+            );
+            continue;
+        }
+        m_breedStandards[breedIdx].color = chosenColor;
+        break;
+    }
+
+
+    QMessageBox msgBox(this);
+    msgBox.setWindowTitle("Запрос сохранения новой породы");
+    msgBox.setIcon(QMessageBox::Warning);
+    msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                   "Сохранить добавленную породу в файл настроек? При выборе пункта ПРИМЕНИТЬ новая порода "
+                   "будет использоваться только до перезапуска программы!</td></tr></table>");
+    QPushButton *saveBtn  = msgBox.addButton("Сохранить", QMessageBox::AcceptRole);
+    QPushButton *applyBtn = msgBox.addButton("Применить", QMessageBox::DestructiveRole);
+    QPushButton *rejBtn   = msgBox.addButton("Отказаться", QMessageBox::RejectRole);
+    msgBox.exec();
+
+    QAbstractButton *clicked = msgBox.clickedButton();
+    if (clicked == saveBtn) {
+        saveBreedsToSettings();
+        setTopConsoleText("Новая порода сохранена в таблицу эталонов");
+    } else if (clicked == applyBtn) {
+        setTopConsoleText("Новая порода применена до перезапуска программы");
+    } else {
+        Q_UNUSED(rejBtn);
+        m_breedStandards = m_breedsBackupList;
+        setTopConsoleText("Добавление новой породы отменено");
+    }
+
+    m_breedsEditMode = BreedsEditMode::None;
+    m_breedsActiveRow = -1;
+    m_breedsBackupList.clear();
+    resetBreedsHintText();
+    rebuildBreedsTable();
+    if (m_breedsTable) m_breedsTable->clearFocus();
+}
+
+void MainWindow::onBreedsCellChanged(int row, int col)
+{
+    if (m_breedsIgnoreCellChange || !m_breedsTable) return;
+    if (m_breedsEditMode == BreedsEditMode::None) return;
+    if (row != m_breedsActiveRow || col < 1 || col > 10) return;
+
+    QTableWidgetItem *item = m_breedsTable->item(row, col);
+    if (!item) return;
+
+    QString rawText = item->text();
+    if (rawText.trimmed() == ">>") return;
+
+    double numVal = 0.0;
+    QString errMsg;
+    int breedIdx = row - 2;
+    if (breedIdx < 0 || breedIdx >= m_breedStandards.size()) return;
+
+    if (!validateBreedCell(row, col, rawText, numVal, errMsg)) {
+        m_breedsValidationAlertActive = true;
+        QMessageBox::warning(this, "Некорректные данные", errMsg);
+
+        {
+            QSignalBlocker blocker(m_breedsTable);
+            if (m_breedsEditMode == BreedsEditMode::InsertNew) {
+                item->setText(">>");
+            } else {
+                const BreedStandard &curB = m_breedStandards[breedIdx];
+                QString restoreText;
+                switch (col) {
+                case 1:  restoreText = curB.name; break;
+                case 2:  restoreText = curB.latinName; break;
+                case 3:  restoreText = QString::number(curB.ciMin, 'g', 10); break;
+                case 4:  restoreText = QString::number(curB.ciMax, 'g', 10); break;
+                case 5:  restoreText = QString::number(curB.dsaMin, 'g', 10); break;
+                case 6:  restoreText = QString::number(curB.dsaMax, 'g', 10); break;
+                case 7:  restoreText = QString::number(curB.hiMin, 'g', 10); break;
+                case 8:  restoreText = QString::number(curB.hiMax, 'g', 10); break;
+                case 9:  restoreText = QString::number(curB.probMin, 'g', 10); break;
+                case 10: restoreText = QString::number(curB.probMax, 'g', 10); break;
+                default: break;
+                }
+                item->setText(restoreText);
+            }
+        }
+
+        QTimer::singleShot(80, this, [this, row, col]() {
+            m_breedsValidationAlertActive = false;
+            if (!m_breedsTable || m_breedsEditMode == BreedsEditMode::None) return;
+            m_breedsTable->activateWindow();
+            m_breedsTable->setFocus(Qt::OtherFocusReason);
+            m_breedsTable->setCurrentCell(row, col);
+            if (auto *it = m_breedsTable->item(row, col)) {
+                it->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable);
+                m_breedsTable->editItem(it);
+                if (auto *editor = m_breedsTable->findChild<QLineEdit *>()) {
+                    editor->selectAll();
+                }
+            }
+        });
+
+        return;
+    }
+
+
+    QString cleanText = (col <= 2) ? rawText.trimmed() : QString::number(numVal, 'g', 10);
+    m_breedsIgnoreCellChange = true;
+    item->setText(cleanText);
+    m_breedsIgnoreCellChange = false;
+
+    BreedStandard &b = m_breedStandards[breedIdx];
+    switch (col) {
+    case 1:  b.name      = cleanText; break;
+    case 2:  b.latinName = cleanText; break;
+    case 3:  b.ciMin     = numVal;    break;
+    case 4:  b.ciMax     = numVal;    break;
+    case 5:  b.dsaMin    = numVal;    break;
+    case 6:  b.dsaMax    = numVal;    break;
+    case 7:  b.hiMin     = numVal;    break;
+    case 8:  b.hiMax     = numVal;    break;
+    case 9:  b.probMin   = numVal;    break;
+    case 10: b.probMax   = numVal;    break;
+    default: break;
+    }
+
+    if (m_breedsEditMode == BreedsEditMode::EditRow) {
+        m_breedsCellBackupText = cleanText;
+        return;
+    }
+
+    // Режим InsertNew: пошаговый переход к следующей ячейке
+    if (col < 10) {
+        int nextCol = col + 1;
+        m_breedsIgnoreCellChange = true;
+        for (int c = 1; c <= 10; ++c) {
+            if (auto *it = m_breedsTable->item(row, c)) {
+                it->setFlags(c == nextCol
+                    ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
+                    : Qt::ItemIsEnabled);
+            }
+        }
+        auto *nextIt = m_breedsTable->item(row, nextCol);
+        if (nextIt && nextIt->text().isEmpty()) {
+            nextIt->setText(">>");
+        }
+        m_breedsIgnoreCellChange = false;
+        m_breedsTable->setCurrentCell(row, nextCol);
+        } else {
+        // Введена последняя (10-я) ячейка — проверяем, что все 10 заполнены, и запрашиваем цвет
+        bool allFilled = true;
+        for (int c = 1; c <= 10; ++c) {
+        QString t = m_breedsTable->item(row, c) ? m_breedsTable->item(row, c)->text().trimmed() : QString();
+        if (t.isEmpty() || t == ">>") {
+        allFilled = false;
+        break;
+        }
+        }
+        if (allFilled) {
+        finishInsertNewBreed(row);
+        }
+        }
+        }
+        void MainWindow::updateBreedsHoverHighlight(int hoverRow, int hoverCol)
+        {
+        if (!m_breedsTable) return;
+        if (m_breedsEditMode != BreedsEditMode::None) return;
+        int targetRow = (hoverCol == 0 && hoverRow >= 1) ? hoverRow : -1;
+        if (m_hoveredBreedRow == targetRow) return;
+        m_hoveredBreedRow = targetRow;
+        bool isDark = (m_currentTheme == AppTheme::Dark);
+        #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+        #endif
+        QColor defaultBg = isDark ? QColor(30, 30, 32) : QColor(255, 255, 255);
+        QColor defaultFg = isDark ? QColor(235, 235, 235) : QColor(20, 20, 20);
+        m_breedsIgnoreCellChange = true;
+        // 1. Ячейка «Помесь» (row = 1, col = 0)
+        if (auto *hybridItem = m_breedsTable->item(1, 0)) {
+        if (targetRow == 1) {
+        hybridItem->setBackground(QBrush(m_samplePlotColor));
+        hybridItem->setForeground(QBrush(Qt::white));
+        } else {
+        hybridItem->setBackground(QBrush(defaultBg));
+        hybridItem->setForeground(QBrush(defaultFg));
+        }
+        }
+        // 2. Ячейки порядковых номеров пород (row = 2..N, col = 0)
+        for (int i = 0; i < m_breedStandards.size(); ++i) {
+        int r = i + 2;
+        if (auto *numItem = m_breedsTable->item(r, 0)) {
+        if (targetRow == r) {
+        const QColor &c = m_breedStandards[i].color;
+        numItem->setBackground(QBrush(c));
+        numItem->setForeground(QBrush(c.lightness() < 128 ? Qt::white : Qt::black));
+        } else {
+        numItem->setBackground(QBrush(defaultBg));
+        numItem->setForeground(QBrush(defaultFg));
+        }
+        }
+        }
+        m_breedsIgnoreCellChange = false;
+        }
+        void MainWindow::rebuildBreedsTable()
+        {
+        if (!m_breedsTable) return;
+        m_breedsIgnoreCellChange = true;
+        m_breedsTable->clear();
+        m_breedsTable->clearSpans();
+        int dataCount = m_breedStandards.size();
+        m_breedsTable->setRowCount(2 + dataCount);
+        m_breedsTable->setColumnCount(11);
+        m_breedsTable->setColumnWidth(0, 76);
+        m_breedsTable->setColumnWidth(1, 300);
+        m_breedsTable->setColumnWidth(2, 185);
+        for (int c = 3; c < 11; ++c) {
+        m_breedsTable->setColumnWidth(c, 82);
+        }
+        m_breedsTable->horizontalHeader()->setStretchLastSection(true);
+        m_breedsTable->setRowHeight(0, 42);
+        m_breedsTable->setRowHeight(1, 28);
+        QColor headerBg = m_breedsTable->palette().color(QPalette::Base);
+        auto makeItem = [&](int row, int col, const QString &text, bool isHeader, bool editable = false) {
+        auto *item = new QTableWidgetItem(text);
+        item->setTextAlignment(Qt::AlignCenter);
+        if (isHeader) {
+        item->setBackground(headerBg);
+        item->setFlags(Qt::ItemIsEnabled);
+        } else if (editable) {
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable);
+        } else {
+        item->setFlags(Qt::ItemIsEnabled);
+        }
+        m_breedsTable->setItem(row, col, item);
+        };
+        // Шапка (строки 0 и 1)
+        for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 11; ++c) {
+        makeItem(r, c, "", true);
+        }
+        }
+        m_breedsTable->setSpan(0, 1, 1, 2);
+        m_breedsTable->setSpan(0, 3, 1, 2);
+        m_breedsTable->setSpan(0, 5, 1, 2);
+        m_breedsTable->setSpan(0, 7, 1, 2);
+        m_breedsTable->setSpan(0, 9, 1, 2);
+        m_breedsTable->item(0, 1)->setText("Порода пчел");
+        m_breedsTable->item(0, 3)->setText("Кубитальный\nиндекс");
+        m_breedsTable->item(0, 5)->setText("Дискоидальное\nсмещение");
+        m_breedsTable->item(0, 7)->setText("Гантельный\nиндекс");
+        m_breedsTable->item(0, 9)->setText("Длина\nхоботка");
+        m_breedsTable->item(1, 1)->setText("Название породы");
+        m_breedsTable->item(1, 2)->setText("Латинское название");
+        m_breedsTable->item(1, 3)->setText("min");
+        m_breedsTable->item(1, 4)->setText("max");
+        m_breedsTable->item(1, 5)->setText("min");
+        m_breedsTable->item(1, 6)->setText("max");
+        m_breedsTable->item(1, 7)->setText("min");
+        m_breedsTable->item(1, 8)->setText("max");
+        m_breedsTable->item(1, 9)->setText("min");
+        m_breedsTable->item(1, 10)->setText("max");
+        if (auto *hybridItem = m_breedsTable->item(1, 0)) {
+        hybridItem->setText("Помесь");
+        hybridItem->setToolTip("Цвет помесных образцов на графиках: " + m_samplePlotColor.name());
+        }
+        auto fmtNum = [](double v) -> QString {
+        return QString::number(v, 'g', 10);
+        };
+        for (int i = 0; i < dataCount; ++i) {
+        int r = i + 2;
+        m_breedsTable->setRowHeight(r, 28);
+        const BreedStandard &b = m_breedStandards[i];
+        bool rowEditable = (m_breedsEditMode == BreedsEditMode::EditRow && r == m_breedsActiveRow);
+        makeItem(r, 0, QString::number(i + 1), true, false);
+        if (auto *numItem = m_breedsTable->item(r, 0)) {
+        numItem->setToolTip("Цвет на графиках: " + b.color.name());
+        }
+        makeItem(r, 1, b.name, false, rowEditable);
+        makeItem(r, 2, b.latinName, false, rowEditable);
+        makeItem(r, 3, fmtNum(b.ciMin), false, rowEditable);
+        makeItem(r, 4, fmtNum(b.ciMax), false, rowEditable);
+        makeItem(r, 5, fmtNum(b.dsaMin), false, rowEditable);
+        makeItem(r, 6, fmtNum(b.dsaMax), false, rowEditable);
+        makeItem(r, 7, fmtNum(b.hiMin), false, rowEditable);
+        makeItem(r, 8, fmtNum(b.hiMax), false, rowEditable);
+        makeItem(r, 9, fmtNum(b.probMin), false, rowEditable);
+        makeItem(r, 10, fmtNum(b.probMax), false, rowEditable);
+        }
+        bool isEditingBreeds = (m_breedsEditMode != BreedsEditMode::None);
+        m_breedsTable->setEditTriggers(isEditingBreeds
+            ? (QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed | QAbstractItemView::AnyKeyPressed)
+            : QAbstractItemView::NoEditTriggers);
+        m_breedsTable->setSelectionMode(isEditingBreeds
+            ? QAbstractItemView::SingleSelection
+            : QAbstractItemView::NoSelection);
+        m_breedsTable->setFocusPolicy(isEditingBreeds ? Qt::StrongFocus : Qt::NoFocus);
+        if (!isEditingBreeds) {
+            m_breedsTable->clearSelection();
+            m_breedsTable->setCurrentCell(-1, -1);
+        }
+        m_breedsIgnoreCellChange = false;
+        m_hoveredBreedRow = -1;
+        updateBreedsHoverHighlight(-1, -1);
+
+        }
+        void MainWindow::onBreedsTableContextMenu(const QPoint &pos)
+        {
+            if (!m_breedsTable) return;
+            if (m_breedsEditMode != BreedsEditMode::None) return;
+
+            QTableWidgetItem *clickedItem = m_breedsTable->itemAt(pos);
+            if (!clickedItem) return;
+
+            int row = clickedItem->row();
+            int col = clickedItem->column();
+            if (col != 0 || row < 1) return;
+            auto isAchromaticColor = [](const QColor &c) -> bool {
+                int maxC = qMax(c.red(), qMax(c.green(), c.blue()));
+                int minC = qMin(c.red(), qMin(c.green(), c.blue()));
+                return (maxC - minC) < 42;
+            };
+
+            // Ячейка «Помесь» (row == 1)
+            if (row == 1) {
+                QMenu hybridMenu(this);
+                QAction *colorAct = hybridMenu.addAction(QIcon(":/Images/21.png"), "Изменить цвет");
+                if (hybridMenu.exec(m_breedsTable->viewport()->mapToGlobal(pos)) != colorAct) return;
+
+                QColor color;
+                while (true) {
+                    color = QColorDialog::getColor(m_samplePlotColor, this, "Цвет «Помесь» на графиках");
+                    if (!color.isValid()) return;
+                    if (isAchromaticColor(color)) {
+                        QMessageBox::warning(
+                            this,
+                            "Недопустимый цвет",
+                            "Белый, чёрный и оттенки серого зарезервированы для оформления сетки, осей "
+                            "и границ доверительного интервала (95%).\n\nПожалуйста, выберите цветной оттенок."
+                        );
+                        continue;
+                    }
+                    break;
+                }
+
+
+
+                QMessageBox msgBox(this);
+                msgBox.setWindowTitle("Запрос сохранения изменений");
+                msgBox.setIcon(QMessageBox::Warning);
+                msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                               "Сохранить изменения цвета? При выборе пункта ПРИМЕНИТЬ возможно использовать "
+                               "измененные цвета только до перезапуска программы!</td></tr></table>");
+                QPushButton *saveBtn  = msgBox.addButton("Сохранить", QMessageBox::AcceptRole);
+                QPushButton *applyBtn = msgBox.addButton("Применить", QMessageBox::DestructiveRole);
+                QPushButton *rejBtn   = msgBox.addButton("Отказаться", QMessageBox::RejectRole);
+                msgBox.exec();
+
+                QAbstractButton *clicked = msgBox.clickedButton();
+                if (clicked == saveBtn) {
+                    m_samplePlotColor = color;
+                    saveBreedsToSettings();
+                    rebuildBreedsTable();
+                    setTopConsoleText("Цвет «Помесь» сохранён");
+                } else if (clicked == applyBtn) {
+                    m_samplePlotColor = color;
+                    rebuildBreedsTable();
+                    setTopConsoleText("Цвет «Помесь» применён до перезапуска программы");
+                } else {
+                    Q_UNUSED(rejBtn);
+                }
+                return;
+            }
+
+            // Ячейки порядковых номеров пород (row >= 2)
+            int breedIdx = row - 2;
+            if (breedIdx < 0 || breedIdx >= m_breedStandards.size()) return;////////
+
+            QMenu menu(this);
+            QAction *colorAct       = menu.addAction(QIcon(":/Images/21.png"), "Изменить цвет");
+            QAction *insertBelowAct = menu.addAction(QIcon(":/Images/19.png"), "Добавить строку ниже выделенной");
+            QAction *insertAboveAct = menu.addAction(QIcon(":/Images/20.png"), "Добавить строку выше выделенной");
+            QAction *editRowAct     = menu.addAction(QIcon(":/Images/18.png"), "Редактировать строку таблицы");
+            QAction *removeRowAct   = menu.addAction(QIcon(":/Images/12.png"), "Удалить строку");
+            menu.addSeparator();
+            QAction *resetDefAct    = menu.addAction(QIcon(":/Images/22.png"), "Сброс на настройки по умолчанию");
+
+
+            QAction *chosen = menu.exec(m_breedsTable->viewport()->mapToGlobal(pos));
+            if (!chosen) return;
+
+            // 1. Изменить цвет породы (сохранить / применить / отказаться)
+            if (chosen == colorAct) {
+                QColor color;
+                while (true) {
+                    color = QColorDialog::getColor(m_breedStandards[breedIdx].color, this, "Цвет породы на графиках");
+                    if (!color.isValid()) return;
+                    if (isAchromaticColor(color)) {
+                        QMessageBox::warning(
+                            this,
+                            "Недопустимый цвет",
+                            "Белый, чёрный и оттенки серого зарезервированы для оформления сетки, осей "
+                            "и границ доверительного интервала (95%).\n\nПожалуйста, выберите цветной оттенок."
+                        );
+                        continue;
+                    }
+                    break;
+                }
+
+
+
+                QMessageBox msgBox(this);
+                msgBox.setWindowTitle("Запрос сохранения изменений");
+                msgBox.setIcon(QMessageBox::Warning);
+                msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                               "Сохранить изменения цвета? При выборе пункта ПРИМЕНИТЬ возможно использовать "
+                               "измененные цвета только до перезапуска программы!</td></tr></table>");
+                QPushButton *saveBtn  = msgBox.addButton("Сохранить", QMessageBox::AcceptRole);
+                QPushButton *applyBtn = msgBox.addButton("Применить", QMessageBox::DestructiveRole);
+                QPushButton *rejBtn   = msgBox.addButton("Отказаться", QMessageBox::RejectRole);
+                msgBox.exec();
+
+                QAbstractButton *clicked = msgBox.clickedButton();
+                if (clicked == saveBtn) {
+                    m_breedStandards[breedIdx].color = color;
+                    saveBreedsToSettings();
+                    rebuildBreedsTable();
+                    setTopConsoleText("Цвет породы сохранён");
+                } else if (clicked == applyBtn) {
+                    m_breedStandards[breedIdx].color = color;
+                    rebuildBreedsTable();
+                    setTopConsoleText("Цвет породы применён до перезапуска программы");
+                } else {
+                    Q_UNUSED(rejBtn);
+                }
+                return;
+            }
+
+            // 2. Добавить строку ниже или выше выделенной
+            if (chosen == insertBelowAct || chosen == insertAboveAct) {
+                m_breedsBackupList = m_breedStandards;
+                int insertBreedPos = (chosen == insertBelowAct) ? (breedIdx + 1) : breedIdx;
+                int insertTableRow = insertBreedPos + 2;
+
+                BreedStandard emptyBreed;
+                emptyBreed.color = QColor("#00bcd4");
+                m_breedStandards.insert(insertBreedPos, emptyBreed);
+
+                m_breedsEditMode = BreedsEditMode::InsertNew;
+                m_breedsActiveRow = insertTableRow;
+                rebuildBreedsTable();
+
+                m_breedsIgnoreCellChange = true;
+                for (int c = 1; c <= 10; ++c) {
+                    if (auto *it = m_breedsTable->item(insertTableRow, c)) {
+                        it->setText(c == 1 ? ">>" : "");
+                        it->setFlags(c == 1
+                            ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable)
+                            : Qt::ItemIsEnabled);
+                    }
+                }
+                m_breedsIgnoreCellChange = false;
+
+                m_breedsTable->setFocus();
+                m_breedsTable->setCurrentCell(insertTableRow, 1);
+
+                if (m_breedsHintLabel) {
+                    m_breedsHintLabel->setText(
+                        "<table width=\"100%\">"
+                        "<tr><td width=\"100%\" align=\"left\">Режим: &nbsp;&nbsp;<u>Ввод данных новой породы пчел.</u></td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">1. Начинайте ввод данных в выделенную ячейку. По завершении ввода данных в ячейку нажмите кнопку Enter на клавиатуре компьютера.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">2. Для перехода к следующей ячейке нажмите кнопку &#9658; или Enter на клавиатуре компьютера. Переход на следующую пустую ячейку вправо возможен только после корректного заполнения текущей.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">3. Для возврата к предыдущей ячейке нажмите кнопку &#9668; на клавиатуре компьютера.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">4. После ввода данных в последнюю ячейку таблицы выберите цвет, которым добавленная порода будет отображаться на графиках.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\"><font color=\"red\">5. Для корректной работы программы все ячейки должны быть заполнены! Не полностью заполненная строка удалится автоматически при нажатии Esc или переходе на другую вкладку!</font></td></tr>"
+                        "</table>"
+                    );
+                }
+                return;
+            }
+
+            // 3. Редактировать строку таблицы
+            if (chosen == editRowAct) {
+                m_breedsBackupList = m_breedStandards;
+                m_breedsEditMode = BreedsEditMode::EditRow;
+                m_breedsActiveRow = row;
+                rebuildBreedsTable();
+                highlightBreedsRow(row, QColor("#0078D7"), Qt::white);
+
+                m_breedsTable->setFocus();
+                m_breedsTable->setCurrentCell(row, 1);
+                if (auto *it = m_breedsTable->item(row, 1)) {
+                    m_breedsCellBackupText = it->text();
+                }
+
+                if (m_breedsHintLabel) {
+                    m_breedsHintLabel->setText(
+                        "<table width=\"100%\">"
+                        "<tr><td width=\"100%\" align=\"left\">Режим: &nbsp;&nbsp;<u>Редактирование выделенной строки.</u></td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">1. Выберите ячейку таблицы для редактирования и дважды щелкните по ней левой кнопкой мышки (или нажмите F2).</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">2. Введите корректные данные в ячейку и подтвердите ввод клавишей Enter.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\">3. Для завершения редактирования строки нажмите кнопку Enter вне режима ввода ячейки — откроется запрос сохранения или применения изменений.</td></tr>"
+                        "<tr><td width=\"100%\" align=\"left\"><font color=\"red\">4. При нажатии Esc или переходе с данной вкладки на другую все несохраненные данные сбрасываются автоматически.</font></td></tr>"
+                        "</table>"
+                    );
+                }
+                return;
+            }
+
+            // 4. Удалить строку (с подсветкой красным и запретом удаления последней строки)
+            if (chosen == removeRowAct) {
+                highlightBreedsRow(row, QColor("#DC2626"), Qt::white);
+
+                if (m_breedStandards.size() <= 1) {
+                    QMessageBox::critical(
+                        this,
+                        "Попытка удаления последней строки с данными!",
+                        "<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\"><font color=\"red\">"
+                        "Вы пытаетесь удалить последнюю строку с эталонными значениями пород! "
+                        "Без эталонных значений работа программы невозможна!</font></td></tr></table>"
+                    );
+                    clearBreedsRowHighlight(row);
+                    m_breedsTable->clearFocus();
+                    return;
+                }
+
+                QMessageBox msgBox(this);
+                msgBox.setWindowTitle("Запрос подтверждения удаления строки");
+                msgBox.setIcon(QMessageBox::Warning);
+                msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                               "Вы действительно хотите удалить выбранную строку?</td></tr></table>");
+                QPushButton *yesBtn = msgBox.addButton("Да", QMessageBox::AcceptRole);
+                QPushButton *noBtn  = msgBox.addButton("Нет", QMessageBox::RejectRole);
+                msgBox.setDefaultButton(noBtn);
+                msgBox.exec();
+
+                if (msgBox.clickedButton() == yesBtn) {
+                    m_breedStandards.removeAt(breedIdx);
+                    saveBreedsToSettings();
+                    rebuildBreedsTable();
+                    setTopConsoleText("Порода удалена из таблицы эталонов");
+                } else {
+                    clearBreedsRowHighlight(row);
+                }
+                m_breedsTable->clearFocus();
+                return;
+            }
+
+            // 5. Сброс на настройки по умолчанию
+            if (chosen == resetDefAct) {
+                QMessageBox msgBox(this);
+                msgBox.setWindowTitle("Запрос сброса таблицы на заводские настройки");
+                msgBox.setIcon(QMessageBox::Warning);
+                msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">"
+                               "Вы действительно хотите загрузить значения таблицы по умолчанию? "
+                               "Все сделанные Вами изменения за все время будут утеряны! Продолжить?</td></tr></table>");
+                QPushButton *yesBtn = msgBox.addButton("Да", QMessageBox::AcceptRole);
+                QPushButton *noBtn  = msgBox.addButton("Нет", QMessageBox::RejectRole);
+                msgBox.setDefaultButton(noBtn);
+                msgBox.exec();
+
+                if (msgBox.clickedButton() == yesBtn) {
+                    initDefaultBreeds();
+                    saveBreedsToSettings();
+                    rebuildBreedsTable();
+                    setTopConsoleText("Восстановлены стандартные эталоны пород");
+                }
+                m_breedsTable->clearFocus();
+            }
+        }
+
+
+
+void MainWindow::applyMarkerSettings()
+{
+    if (m_anchorPreviewItem) {
+        double r = m_markerRadius;
+        m_anchorPreviewItem->setRect(-r, -r, r * 2.0, r * 2.0);
+        m_anchorPreviewItem->setPen(QPen(m_markerSelectedColor, m_markerPenWidth));
+    }
+
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+    auto shapeEnum = (m_markerShape == 1) ? MarkerItem::Filled : MarkerItem::Ring;
+    for (MarkerItem *marker : m_markers) {
+        if (!marker) continue;
+        marker->setRadius(m_markerRadius);
+        marker->setFontSize(m_markerFontSize);
+        marker->setTextOffset(offset);
+        marker->setAppearance(shapeEnum, m_markerPenWidth,
+                              m_markerNormalColor, m_markerSelectedColor,
+                              m_markerNormalTextColor, m_markerSelectedTextColor);
+    }
+}
+
+void MainWindow::applyEffectiveDpi()
+{
+    if (m_autoDetectDpi) {
+        if (m_fileDetectedDpiX > 0.0 && m_fileDetectedDpiY > 0.0) {
+            m_imageDpiX = m_fileDetectedDpiX;
+            m_imageDpiY = m_fileDetectedDpiY;
+            m_pxPerMmX = m_imageDpiX / 25.4;
+            m_pxPerMmY = m_imageDpiY / 25.4;
+        } else {
+            m_imageDpiX = 0.0;
+            m_imageDpiY = 0.0;
+            m_pxPerMmX = 0.0;
+            m_pxPerMmY = 0.0;
+        }
+    } else {
+        m_imageDpiX = m_manualDpiX;
+        m_imageDpiY = m_manualDpiY;
+        m_pxPerMmX = m_manualDpiX / 25.4;
+        m_pxPerMmY = m_manualDpiY / 25.4;
+    }
+
+    if (!m_currentOpenedFilePath.isEmpty()) {
+        updateBottomConsoleFileStatus(m_currentOpenedFilePath,
+                                      m_currentImagePath.isEmpty() ? m_currentOpenedFilePath : m_currentImagePath,
+                                      m_pixmapItem != nullptr);
+    }
+    if (!m_samples.isEmpty()) {
+        runBackgroundAnalysis();
+        updateGroupListHighlights();
+
+    }
+}
+
+void MainWindow::updateTopConsoleForSample(int sampleIdx)
+{
+    if (!m_topConsoleLabel) return;
+
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg = isDark ? "#52525B" : "#DCE0E7";
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+
+    auto badge = [&](const QString &text) -> QString {
+        return QString("<span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, text.toHtmlEscaped());
+    };
+
+    // Случай 1: Изображение не загружено (например, открыт .tps или .amp/.aek без картинки)
+    if (!m_pixmapItem || m_currentImagePath.isEmpty()) {
+        if (m_lastAnalysis.valid && m_lastAnalysis.fullGroups > 0) {
+            int resIdx = sampleIdx;
+            if (resIdx < 0 || resIdx >= m_lastAnalysis.fullGroups) {
+                resIdx = m_lastAnalysis.fullGroups - 1; // Последний обработанный образец
+            }
+            int sampleNum = m_lastAnalysis.sampleNumbers[resIdx];
+            const QString leftHtml = QString("Образец: %1").arg(badge(QString("№%1").arg(sampleNum)));
+            QString errText = validateSampleMarkers(sampleNum - 1, resIdx);
+            if (!errText.isEmpty()) {
+                setTopConsoleSections(
+                            leftHtml,
+                            QString("<u><b><font color='#EF4444'>%1</font></b></u>").arg(errText.toHtmlEscaped()),
+                            ""
+                            );
+                return;
+            }
+
+            QStringList metrics;
+            metrics << QString("Ci = %1").arg(badge(QString::number(m_lastAnalysis.ciVals[resIdx], 'f', 3)));
+            if (m_lastAnalysis.canCalcDsa) {
+                metrics << QString("DsA = %1°").arg(badge(QString::number(m_lastAnalysis.dsaVals[resIdx], 'f', 2)));
+            }
+            if (m_lastAnalysis.canCalcHi) {
+                metrics << QString("Hi = %1").arg(badge(QString::number(m_lastAnalysis.hiVals[resIdx], 'f', 3)));
+            }
+            if (m_lastAnalysis.hasProboscis) {
+                const QString dhStr = m_lastAnalysis.probInMm
+                        ? QString("%1 мм").arg(m_lastAnalysis.probVals[resIdx], 0, 'f', 2)
+                        : QString("%1 px").arg(m_lastAnalysis.probPxVals[resIdx], 0, 'f', 1);
+                metrics << QString("Dh = %1").arg(badge(dhStr));
+            }
+
+            const QString centerHtml = "Промеры:&nbsp;&nbsp;" + metrics.join("&nbsp;&nbsp;&nbsp;");
+            const QString rightHtml = QString("Порода: %1").arg(badge(m_lastAnalysis.sampleBreedLabels[resIdx]));
+            setTopConsoleSections(leftHtml, centerHtml, rightHtml);
+        } else {
+            setTopConsoleText("");
+        }
+        return;
+    }
+
+    // Если меток нет вообще — выводим статус открытого файла
+    if (m_samples.isEmpty() || m_markers.isEmpty()) {
+        const QString schemeText = m_schemeCombo ? m_schemeCombo->currentText() : QString();
+        const QString fileName = QFileInfo(m_currentImagePath).fileName();
+        setTopConsoleSections(
+                    QString("Режим: %1").arg(badge(schemeText)),
+                    QString("Открыт файл: %1").arg(badge(fileName)),
+                    "Нет установленных меток"
+                    );
+        return;
+    }
+
+    // Определяем индекс образца (если не передан — берём текущий в боковой панели или последний)
+
+    int sampleOffset = (m_batchMode == BatchMode::Merge && m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
+            ? m_mergedPages[m_currentMergedPageIdx].startSampleIndex
+            : 0;
+
+    // Определяем локальный индекс образца на текущем листе
+    int q = sampleIdx;
+    if (q < 0 || q >= m_samples.size()) {
+        if (m_groupList && m_groupList->currentRow() >= 0) {
+            int localFromRow = m_groupList->currentRow() - sampleOffset;
+            if (localFromRow >= 0 && localFromRow < m_samples.size()) {
+                q = localFromRow;
+            } else {
+                q = m_samples.size() - 1;
+            }
+        } else {
+            q = m_samples.size() - 1;
+        }
+    }
+
+    int globalSampleIdx = sampleOffset + q;
+    int globalSampleNum = globalSampleIdx + 1;
+
+    const SampleGroup &grp = m_samples[q];
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    int step = wingReq + (hasProb ? 2 : 0);
+    int baseNum = globalSampleIdx * step;
+
+    // Собираем номера отсутствующих меток образца
+    QStringList missingNums;
+    for (int i = 0; i < wingReq; ++i) {
+        if (i >= grp.wingMarkers.size() || !grp.wingMarkers[i]) {
+            missingNums << QString("№%1").arg(baseNum + i + 1);
+        }
+    }
+    if (hasProb) {
+        for (int j = 0; j < 2; ++j) {
+            if (j >= grp.probMarkers.size() || !grp.probMarkers[j]) {
+                missingNums << QString("№%1").arg(baseNum + wingReq + j + 1);
+            }
+        }
+    }
+
+    const QString leftHtml = QString("Образец: %1").arg(badge(QString("№%1").arg(globalSampleNum)));
+
+    // Если на образце не хватает меток для расчёта
+    if (!missingNums.isEmpty()) {
+        const QString prefix = (missingNums.size() > 1)
+                ? "На образце не проставлены необходимые для расчёта метки. Отсутствуют метки: "
+                : "На образце не проставлена необходимая для расчёта метка. Отсутствует метка: ";
+        setTopConsoleSections(leftHtml, prefix + badge(missingNums.join(", ")), "");
+        return;
+    }
+
+    // Образец полный — ищем его расчётные данные в m_lastAnalysis по сквозному номеру
+    int resIdx = m_lastAnalysis.valid ? m_lastAnalysis.sampleNumbers.indexOf(globalSampleNum) : -1;
+    if (resIdx < 0) {
+        const_cast<MainWindow *>(this)->runBackgroundAnalysis();
+        resIdx = m_lastAnalysis.valid ? m_lastAnalysis.sampleNumbers.indexOf(globalSampleNum) : -1;
+    }
+
+    if (resIdx >= 0) {
+        QString errText = validateSampleMarkers(q, resIdx);
+        if (!errText.isEmpty()) {
+            setTopConsoleSections(
+                        leftHtml,
+                        QString("<u><b><font color='#EF4444'>%1</font></b></u>").arg(errText.toHtmlEscaped()),
+                        ""
+                        );
+            return;
+        }
+
+        QStringList metrics;
+        metrics << QString("Ci = %1").arg(badge(QString::number(m_lastAnalysis.ciVals[resIdx], 'f', 3)));
+        if (m_lastAnalysis.canCalcDsa) {
+            metrics << QString("DsA = %1°").arg(badge(QString::number(m_lastAnalysis.dsaVals[resIdx], 'f', 2)));
+        }
+        if (m_lastAnalysis.canCalcHi) {
+            metrics << QString("Hi = %1").arg(badge(QString::number(m_lastAnalysis.hiVals[resIdx], 'f', 3)));
+        }
+        if (m_lastAnalysis.hasProboscis) {
+            const QString dhStr = m_lastAnalysis.probInMm
+                    ? QString("%1 мм").arg(m_lastAnalysis.probVals[resIdx], 0, 'f', 2)
+                    : QString("%1 px").arg(m_lastAnalysis.probPxVals[resIdx], 0, 'f', 1);
+            metrics << QString("Dh = %1").arg(badge(dhStr));
+        }
+
+        const QString centerHtml = "Промеры:&nbsp;&nbsp;" + metrics.join("&nbsp;&nbsp;&nbsp;");
+        const QString rightHtml = QString("Порода: %1").arg(badge(m_lastAnalysis.sampleBreedLabels[resIdx]));
+        setTopConsoleSections(leftHtml, centerHtml, rightHtml);
+    } else {
+        setTopConsoleSections(leftHtml, "Образец размечен полностью", "");
+    }
+}
+
+void MainWindow::updateBottomConsoleContext()
+{
+    if (!m_bottomConsoleLabel) return;
+
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg = isDark ? "#52525B" : "#DCE0E7";
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+
+    auto badge = [&](const QString &text) -> QString {
+        return QString("<span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, text.toHtmlEscaped());
+    };
+
+    int tabIdx = m_tabWidget ? m_tabWidget->currentIndex() : 0;
+
+    // Вкладка 2: Эталоны пород
+    if (tabIdx == 1) {
+        m_bottomConsoleLabel->clear();
+        m_bottomConsoleLabel->setVisible(false);
+        return;
+    }
+    if (!m_bottomConsoleLabel->isVisible()) {
+        m_bottomConsoleLabel->setVisible(true);
+    }
+
+    // Вкладка 3: Результаты
+    if (tabIdx == 2) {
+
+        const QString leftHtml = (m_fullscreenResultsTable != 0)
+                ? QString("Режим: %1.").arg(badge("Полноэкранный просмотр таблицы"))
+                : QString("Режим: %1.").arg(badge("Предварительный просмотр результатов"));
+        const QString rightHtml = (m_fullscreenResultsTable != 0)
+                ? "Двойной клик ЛКМ по таблице вернёт предпросмотр"
+                : "Двойной клик по таблице развернёт её во весь экран";
+
+        QVector<ConsoleSegment> segs;
+        segs.append({ leftHtml, Qt::AlignLeft });
+        if (m_pixmapItem != nullptr && m_fullscreenResultsTable != 2) {
+            segs.append({ "ПКМ по номеру образца — переход к нему", Qt::AlignHCenter });
+        }
+        segs.append({ rightHtml, Qt::AlignRight });
+        renderBottomConsoleFlow(segs);
+        return;
+    }
+
+
+    // Вкладка 4: Графики
+    // Вкладка 4: Графики
+    if (tabIdx == 3) {
+        const QString leftMsg = m_chartsHintLeft.isEmpty()
+                ? "Предварительный просмотр распределений и диаграмм"
+                : m_chartsHintLeft;
+        const QString rightMsg = m_chartsHintRight.isEmpty()
+                ? "Двойной клик на любом распределении развернет его на весь экран и выведет дополнительную информацию"
+                : m_chartsHintRight;
+
+        QString leftHtml = QString("Режим: %1.").arg(badge(leftMsg));
+        QString rightHtml = rightMsg;
+        rightHtml.replace("\n", "<br>");
+
+        QString html = QString(
+            "<table width='100%' border='0' cellspacing='0' cellpadding='0'>"
+            "<tr>"
+            "<td align='left' valign='top' style='padding-right: 12px;'>%1</td>"
+            "<td align='right' valign='top' style='padding-left: 12px;'>%2</td>"
+            "</tr>"
+        ).arg(leftHtml, rightHtml);
+
+        if (!m_chartsHintSecondCenter.isEmpty()) {
+            html += QString(
+                "<tr><td colspan='2' align='center' valign='middle' style='padding-top: 2px;'>%1</td></tr>"
+            ).arg(m_chartsHintSecondCenter.toHtmlEscaped());
+        }
+        html += "</table>";
+
+        m_bottomConsoleLabel->setText(html);
+        return;
+    }
+
+    if (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty()) {
+        int imgPagesTotal = 0;
+        int imgPagePos = 0;
+        for (int i = 0; i < m_mergedPages.size(); ++i) {
+            if (m_mergedPages[i].hasImage) {
+                imgPagesTotal++;
+                if (i == m_currentMergedPageIdx) imgPagePos = imgPagesTotal;
+            }
+        }
+
+        const int totalFilesCount = m_mergedPages.size();
+        const QString imgFileName = (m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
+                ? QFileInfo(m_mergedPages[m_currentMergedPageIdx].imagePath).fileName()
+                : QFileInfo(m_currentImagePath).fileName();
+
+        const QString dpiText = (m_imageDpiX > 0.0)
+                ? QString("Разрешение (%1×%2 dpi)").arg(qRound(m_imageDpiX)).arg(qRound(m_imageDpiY))
+                : "DPI не задан";
+
+        const QString pageCounterHtml = (imgPagesTotal > 0)
+                ? QString("&nbsp;(%1 из %2)").arg(imgPagePos).arg(imgPagesTotal)
+                : "";
+
+        QVector<ConsoleSegment> segs;
+        if (m_isSavedMergedFile) {
+            const QString mergedAmpName = QFileInfo(m_currentAmpPath.isEmpty() ? m_currentOpenedFilePath : m_currentAmpPath).fileName();
+            segs.append({ QString("Режим: %1 (%2, файлов: %3)").arg(badge("Обработка склеенного файла"), badge(mergedAmpName)).arg(totalFilesCount), Qt::AlignLeft });
+            segs.append({ QString("Изображение: %1%2").arg(badge(imgFileName), pageCounterHtml), Qt::AlignHCenter });
+            segs.append({ "Навигация: &#9668; / &#9658;", Qt::AlignHCenter });
+            segs.append({ dpiText, Qt::AlignRight });
+        } else {
+            segs.append({ QString("Режим: %1 (файлов: %2)").arg(badge("Склейка")).arg(totalFilesCount), Qt::AlignLeft });
+            segs.append({ QString("Изображение: %1%2").arg(badge(imgFileName), pageCounterHtml), Qt::AlignHCenter });
+            segs.append({ "Навигация: &#9668; / &#9658;", Qt::AlignHCenter });
+            segs.append({ dpiText, Qt::AlignRight });
+        }
+        renderBottomConsoleFlow(segs);
+        return;
+    }
+
+
+    if (m_batchMode == BatchMode::Separate && !m_separateFiles.isEmpty()) {
+        const QString fName = QFileInfo(m_currentOpenedFilePath).fileName();
+        QString leftHtml = QString("Режим: %1.&nbsp; Файл %2 из %3: %4")
+                .arg(badge("Раздельная обработка"))
+                .arg(m_currentSeparateIdx + 1)
+                .arg(m_separateFiles.size())
+                .arg(badge(fName));
+
+        QString navHint = "Файлы: &#9668; / &#9658;";
+
+        if (!m_separateInnerPages.isEmpty()) {
+            int totalSheets = m_separateInnerPages.size();
+            int innerImgTotal = 0;
+            int innerImgPos = 0;
+            for (int i = 0; i < totalSheets; ++i) {
+                if (m_separateInnerPages[i].hasImage) {
+                    innerImgTotal++;
+                    if (i == m_currentSeparateInnerIdx) innerImgPos = innerImgTotal;
+                }
+            }
+
+            leftHtml += QString(".&nbsp; Состоит из %1 листов").arg(totalSheets);
+
+            if (innerImgTotal > 0) {
+                leftHtml += QString(", на экране лист %1 из %2")
+                        .arg(innerImgPos)
+                        .arg(innerImgTotal);
+            }
+            navHint += "&nbsp;|&nbsp;Листы: ▲ / ▼";
+        }
+
+
+        QVector<ConsoleSegment> segs;
+        segs.append({ leftHtml, Qt::AlignLeft });
+        segs.append({ navHint, Qt::AlignHCenter });
+        if (m_imageDpiX > 0.0) {
+            segs.append({ QString("Разрешение (%1×%2 dpi)").arg(qRound(m_imageDpiX)).arg(qRound(m_imageDpiY)), Qt::AlignRight });
+        }
+        renderBottomConsoleFlow(segs);
+        return;
+    }
+
+
+
+    // Вкладки 1 и 2: Главное окно / Эталоны пород
+
+    // Вкладки 1 и 2: Главное окно / Эталоны пород
+    if (m_currentOpenedFilePath.isEmpty()) {
+        setBottomConsoleSections("", "", "");
+        return;
+    }
+
+    if (m_currentOpenedFilePath.endsWith(".tps", Qt::CaseInsensitive)) {
+        const QString tpsName = QFileInfo(m_currentOpenedFilePath).fileName();
+        setBottomConsoleSections(
+                    QString("Режим: %1.&nbsp;&nbsp;Открыт файл: %2").arg(badge("Обработка отдельного файла"), badge(tpsName)),
+                    "",
+                    ""
+                    );
+        return;
+    }
+
+    updateBottomConsoleFileStatus(m_currentOpenedFilePath, m_currentImagePath, m_pixmapItem != nullptr);
+}
+    void MainWindow::handleSelectedFiles(const QStringList &filePaths)
+    {
+        if (filePaths.isEmpty()) return;
+        m_lastOpenDir = QFileInfo(filePaths.first()).absolutePath();
+        saveSettings();
+
+        if (filePaths.size() == 1) {
+            m_batchMode = BatchMode::Single;
+            m_isSavedMergedFile = false;
+            m_mergedPages.clear();
+            m_currentMergedPageIdx = -1;
+            m_separateFiles.clear();
+            m_separateViewStates.clear();
+            m_currentSeparateIdx = -1;
+            m_separateInnerPages.clear();
+            m_currentSeparateInnerIdx = -1;
+            setFileDirty(false);
+
+
+
+            const QString &filePath = filePaths.first();
+            if (filePath.endsWith(".tps", Qt::CaseInsensitive)) {
+                loadTpsFromPath(filePath);
+            } else if (filePath.endsWith(".aek", Qt::CaseInsensitive)) {
+                loadAekFromPath(filePath);
+            } else if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
+                loadAmpFromPath(filePath);
+            } else if (!QImageReader::imageFormat(filePath).isEmpty()) {
+                loadImageFromPath(filePath);
+            } else {
+                setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
+            }
+            return;
+        }
+
+        QMessageBox msgBox(this);
+        msgBox.setWindowTitle("Запрос режима обработки файлов");
+        msgBox.setIcon(QMessageBox::Warning);
+        msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">Вы выбрали для открытия несколько файлов. "
+                       "Если вы хотите их склеить в один файл, нажмите кнопку СКЛЕИТЬ ФАЙЛЫ. Будет сформирован сводный файл с результатами. "
+                       "Если вы хотите обработать каждый файл раздельно, нажмите кнопку ОБРАБОТАТЬ РАЗДЕЛЬНО. "
+                       "В этом случае после обработки каждого загруженного изображения Вам будет предложено сохранить файл. "
+                       "Навигация между загруженными изображениями производится кнопками ← или → на клавиатуре компьютера (а между листами многостраничного файла — кнопками ↑ или ↓). "
+                       "Нажатие на кнопку ОТМЕНА отменит загрузку и вы сможете выбирать файлы заново.</td></tr></table>");
+
+
+        QPushButton *mergeBtn  = msgBox.addButton("Склеить файлы", QMessageBox::AcceptRole);
+        QPushButton *sepBtn    = msgBox.addButton("Обработать раздельно", QMessageBox::ApplyRole);
+        QPushButton *cancelBtn = msgBox.addButton("Отмена", QMessageBox::DestructiveRole);
+        Q_UNUSED(cancelBtn);
+
+        msgBox.exec();
+        QAbstractButton *clicked = msgBox.clickedButton();
+        if (clicked == mergeBtn) {
+            startMergeMode(filePaths);
+        } else if (clicked == sepBtn) {
+            startSeparateMode(filePaths);
+        }
+    }
+
+    bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outPage) const
+    {
+        outPage = MergedPageData();
+        outPage.sourcePath = filePath;
+        outPage.schemeIndex = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+
+        auto stepForScheme = [](int idx) -> int {
+            switch (idx) {
+            case 0: return 3;
+            case 1: return 5;
+            case 2: return 7;
+            case 3: return 9;
+            case 4: return 8;
+            case 5: return 10;
+            default: return 8;
+            }
+        };
+
+        if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
+            QFile f(filePath);
+            if (!f.open(QIODevice::ReadOnly)) return false;
+            QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            f.close();
+            if (!doc.isObject()) return false;
+            QJsonObject root = doc.object();
+
+            QString imgPath = root["imagePath"].toString();
+            if (!imgPath.isEmpty() && !QFileInfo::exists(imgPath)) {
+                QString fb = QFileInfo(filePath).absolutePath() + "/" + QFileInfo(imgPath).fileName();
+                if (QFileInfo::exists(fb)) imgPath = fb;
+            }
+            outPage.imagePath = imgPath;
+            outPage.hasImage = (!imgPath.isEmpty() && QFileInfo::exists(imgPath) && !QImageReader::imageFormat(imgPath).isEmpty());
+            if (root.contains("schemeName") && m_schemeCombo) {
+                int foundIdx = m_schemeCombo->findText(root["schemeName"].toString());
+                if (foundIdx != -1) outPage.schemeIndex = foundIdx;
+            } else if (root.contains("schemeIndex")) {
+                outPage.schemeIndex = root["schemeIndex"].toInt(4);
+            }
+
+            if (outPage.hasImage) {
+                QImage img(imgPath);
+                if (!img.isNull() && img.dotsPerMeterX() > 0 && img.dotsPerMeterY() > 0) {
+                    double dx = img.dotsPerMeterX() * 0.0254;
+                    double dy = img.dotsPerMeterY() * 0.0254;
+                    if (!(qRound(dx) == 96 && qRound(dy) == 96)) {
+                        outPage.dpiX = dx;
+                        outPage.dpiY = dy;
+                    }
+                }
+            }
+
+            if (root.contains("dpiX")) outPage.dpiX = root["dpiX"].toDouble(outPage.dpiX);
+            if (root.contains("dpiY")) outPage.dpiY = root["dpiY"].toDouble(outPage.dpiY);
+
+            QJsonArray arr = root["markers"].toArray();
+            for (const QJsonValue &v : arr) {
+                QJsonObject o = v.toObject();
+                outPage.points.append(QPointF(o["x"].toDouble(), o["y"].toDouble()));
+            }
+            if (root.contains("view") && root["view"].isObject()) {
+                QJsonObject vo = root["view"].toObject();
+                outPage.scale = vo["scale"].toDouble(1.0);
+                outPage.fitToWindow = vo["fitToWindow"].toBool(true);
+                outPage.hScroll = vo["hScroll"].toInt(0);
+                outPage.vScroll = vo["vScroll"].toInt(0);
+            }
+            int st = stepForScheme(outPage.schemeIndex);
+            outPage.sampleCount = (outPage.points.size() + st - 1) / st;
+            return true;
+        }
+
+        if (filePath.endsWith(".aek", Qt::CaseInsensitive)) {
+            QFile f(filePath);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+            QStringList lines;
+            QTextStream in(&f);
+            while (!in.atEnd()) lines.append(in.readLine().trimmed());
+            f.close();
+            if (lines.size() < 9) return false;
+
+            QString imgPath = lines[0];
+            if (!imgPath.isEmpty() && !QFileInfo::exists(imgPath)) {
+                QString fb = QFileInfo(filePath).absolutePath() + "/" + QFileInfo(imgPath).fileName();
+                if (QFileInfo::exists(fb)) imgPath = fb;
+            }
+            outPage.imagePath = imgPath;
+            outPage.hasImage = (!imgPath.isEmpty() && QFileInfo::exists(imgPath) && !QImageReader::imageFormat(imgPath).isEmpty());
+            double sc = lines[1].toDouble();
+            if (sc > 0.0) {
+                outPage.scale = sc / 100.0;
+                outPage.fitToWindow = false;
+            }
+            int wingPts = lines[4].toInt();
+            bool hasProb = (lines[5].toInt() == 1);
+            if (wingPts == 3) outPage.schemeIndex = hasProb ? 1 : 0;
+            else if (wingPts == 7) outPage.schemeIndex = hasProb ? 3 : 2;
+            else outPage.schemeIndex = hasProb ? 5 : 4;
+
+            if (outPage.hasImage) {
+                QImage img(imgPath);
+                if (!img.isNull() && img.dotsPerMeterX() > 0 && img.dotsPerMeterY() > 0) {
+                    outPage.dpiX = img.dotsPerMeterX() * 0.0254;
+                    outPage.dpiY = img.dotsPerMeterY() * 0.0254;
+                }
+            }
+            for (int i = 8; i < lines.size(); ++i) {
+                if (lines[i].isEmpty()) continue;
+                const QStringList parts = lines[i].split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+                if (parts.size() >= 2) {
+                    bool okX = false, okY = false;
+                    double x = parts[0].toDouble(&okX);
+                    double y = parts[1].toDouble(&okY);
+                    if (okX && okY) outPage.points.append(QPointF(x, y));
+                }
+            }
+            int st = stepForScheme(outPage.schemeIndex);
+            outPage.sampleCount = (outPage.points.size() + st - 1) / st;
+            return true;
+        }
+
+        if (filePath.endsWith(".tps", Qt::CaseInsensitive)) {
+            QFile f(filePath);
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+            QTextStream in(&f);
+            while (!in.atEnd()) {
+                QString line = in.readLine().trimmed();
+                if (line.isEmpty() || line.startsWith("LM=", Qt::CaseInsensitive) || line.startsWith("IMAGE=", Qt::CaseInsensitive)) {
+                    continue;
+                }
+                const QStringList parts = line.split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+                if (parts.size() >= 2) {
+                    bool okX = false, okY = false;
+                    double x = parts[0].toDouble(&okX);
+                    double y = parts[1].toDouble(&okY);
+                    if (okX && okY) outPage.points.append(QPointF(x, -y));
+                }
+            }
+            f.close();
+            outPage.hasImage = false;
+            outPage.schemeIndex = 4;
+            outPage.sampleCount = outPage.points.size() / 8;
+            return !outPage.points.isEmpty();
+        }
+
+        if (!QImageReader::imageFormat(filePath).isEmpty()) {
+            outPage.imagePath = filePath;
+            outPage.hasImage = true;
+            QImage img(filePath);
+            if (!img.isNull() && img.dotsPerMeterX() > 0 && img.dotsPerMeterY() > 0) {
+                outPage.dpiX = img.dotsPerMeterX() * 0.0254;
+                outPage.dpiY = img.dotsPerMeterY() * 0.0254;
+            }
+            outPage.sampleCount = 0;
+            return true;
+        }
+
+        return false;
+    }
+
+    void MainWindow::startMergeMode(const QStringList &filePaths)
+    {
+        QVector<MergedPageData> withImagesAndMarkers;
+        QVector<MergedPageData> withImagesEmpty;
+        QVector<MergedPageData> withoutImages;
+
+        auto classifyPage = [&](const MergedPageData &pg) {
+            if (pg.hasImage) {
+                if (!pg.points.isEmpty()) {
+                    withImagesAndMarkers.append(pg);
+                } else {
+                    withImagesEmpty.append(pg);
+                }
+            } else {
+                withoutImages.append(pg);
+            }
+        };
+
+        for (const QString &path : filePaths) {
+            if (path.endsWith(".amp", Qt::CaseInsensitive)) {
+                QFile f(path);
+                if (f.open(QIODevice::ReadOnly)) {
+                    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+                    f.close();
+                    if (doc.isObject() && (doc.object().value("type").toString() == "merged" || doc.object().contains("pages"))) {
+                        QJsonArray pagesArr = doc.object().value("pages").toArray();
+                        for (const QJsonValue &pv : pagesArr) {
+                            QJsonObject po = pv.toObject();
+                            MergedPageData pg;
+                            pg.sourcePath = po["sourcePath"].toString(path);
+                            pg.imagePath = po["imagePath"].toString();
+                            if (!pg.imagePath.isEmpty() && !QFileInfo::exists(pg.imagePath)) {
+                                QString fb = QFileInfo(path).absolutePath() + "/" + QFileInfo(pg.imagePath).fileName();
+                                if (QFileInfo::exists(fb)) pg.imagePath = fb;
+                            }
+                            pg.hasImage = (!pg.imagePath.isEmpty() && QFileInfo::exists(pg.imagePath) && !QImageReader::imageFormat(pg.imagePath).isEmpty());
+                            pg.schemeIndex = po["schemeIndex"].toInt(4);
+                            pg.dpiX = po["dpiX"].toDouble(0.0);
+                            pg.dpiY = po["dpiY"].toDouble(0.0);
+                            pg.scale = po["scale"].toDouble(1.0);
+                            pg.fitToWindow = po["fitToWindow"].toBool(true);
+                            pg.hScroll = po["hScroll"].toInt(0);
+                            pg.vScroll = po["vScroll"].toInt(0);
+                            for (const QJsonValue &mv : po["markers"].toArray()) {
+                                QJsonObject mo = mv.toObject();
+                                pg.points.append(QPointF(mo["x"].toDouble(), mo["y"].toDouble()));
+                            }
+                            classifyPage(pg);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            MergedPageData pg;
+            if (parseFileForMerge(path, pg)) {
+                classifyPage(pg);
+            }
+        }
+
+        QVector<MergedPageData> allPages = withImagesAndMarkers + withImagesEmpty + withoutImages;
+
+        if (allPages.isEmpty()) {
+            QMessageBox::warning(this, "Ошибка склейки", "Не удалось прочитать ни один из выбранных файлов.");
+            return;
+        }
+
+        closeImage();
+        m_separateFiles.clear();
+        m_separateViewStates.clear();
+        m_currentSeparateIdx = -1;
+        m_separateInnerPages.clear();
+        m_currentSeparateInnerIdx = -1;
+        m_batchMode = BatchMode::Merge;
+        m_isSavedMergedFile = false;
+        m_mergedPages = allPages;
+        m_currentMergedPageIdx = -1;
+        setFileDirty(false);
+
+        recalculateMergedRanges();
+
+        int firstImgIdx = -1;
+        int lastDigitizedImgIdx = -1;
+        for (int i = 0; i < m_mergedPages.size(); ++i) {
+            if (m_mergedPages[i].hasImage) {
+                if (firstImgIdx < 0) firstImgIdx = i;
+                if (m_mergedPages[i].sampleCount > 0) {
+                    lastDigitizedImgIdx = i;
+                }
+            }
+        }
+
+        int targetPageIdx = (lastDigitizedImgIdx >= 0) ? lastDigitizedImgIdx : firstImgIdx;
+
+        if (targetPageIdx >= 0) {
+            int focusGlobalSample = -1;
+            if (lastDigitizedImgIdx >= 0 && m_mergedPages[lastDigitizedImgIdx].sampleCount > 0) {
+                focusGlobalSample = m_mergedPages[lastDigitizedImgIdx].startSampleIndex
+                                  + m_mergedPages[lastDigitizedImgIdx].sampleCount - 1;
+            }
+            loadMergedPage(targetPageIdx, focusGlobalSample);
+        } else {
+            m_currentOpenedFilePath = m_mergedPages.first().sourcePath;
+            showPlaceholderImage();
+            populateReadOnlyGroupList(totalMergedSamplesCount());
+            runBackgroundAnalysis();
+            updateGroupListHighlights();
+            updateZoomActions();
+            updateBottomConsoleContext();
+            updateTopConsoleForSample(-1);
+            updateCanvasNavButtons();
+            QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
+        }
+    }
+
+    void MainWindow::recalculateMergedRanges()
+    {
+        auto stepForScheme = [](int idx) -> int {
+            switch (idx) {
+            case 0: return 3;
+            case 1: return 5;
+            case 2: return 7;
+            case 3: return 9;
+            case 4: return 8;
+            case 5: return 10;
+            default: return 8;
+            }
+        };
+
+        int runningSample = 0;
+        for (int i = 0; i < m_mergedPages.size(); ++i) {
+            MergedPageData &pg = m_mergedPages[i];
+            pg.startSampleIndex = runningSample;
+            if (i == m_currentMergedPageIdx && m_pixmapItem) {
+                pg.sampleCount = m_samples.size();
+            } else {
+                int st = stepForScheme(pg.schemeIndex);
+                pg.sampleCount = (pg.points.size() + st - 1) / st;
+            }
+            runningSample += pg.sampleCount;
+        }
+    }
+
+    int MainWindow::totalMergedSamplesCount() const
+    {
+        int sum = 0;
+        for (const MergedPageData &pg : m_mergedPages) {
+            sum += pg.sampleCount;
+        }
+        return sum;
+    }
+
+    int MainWindow::findMergedPageForGlobalSample(int globalSampleIdx) const
+    {
+        for (int i = 0; i < m_mergedPages.size(); ++i) {
+            const MergedPageData &pg = m_mergedPages[i];
+            if (globalSampleIdx >= pg.startSampleIndex && globalSampleIdx < pg.startSampleIndex + pg.sampleCount) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void MainWindow::syncCurrentPageToMergedData()
+    {
+        if (m_batchMode != BatchMode::Merge) return;
+        if (m_currentMergedPageIdx < 0 || m_currentMergedPageIdx >= m_mergedPages.size()) return;
+        if (!m_pixmapItem) return;
+
+        MergedPageData &pg = m_mergedPages[m_currentMergedPageIdx];
+        pg.schemeIndex = m_schemeCombo ? m_schemeCombo->currentIndex() : pg.schemeIndex;
+        pg.dpiX = m_imageDpiX;
+        pg.dpiY = m_imageDpiY;
+        pg.points.clear();
+        for (MarkerItem *m : m_markers) {
+            if (m) pg.points.append(m->pos());
+        }
+        pg.sampleCount = m_samples.size();
+        pg.scale = m_scale;
+        pg.fitToWindow = m_fitToWindow;
+        if (m_view) {
+            pg.hScroll = m_view->horizontalScrollBar()->value();
+            pg.vScroll = m_view->verticalScrollBar()->value();
+        }
+        recalculateMergedRanges();
+    }
+    void MainWindow::loadMergedPage(int pageIdx, int focusGlobalSampleIdx)
+    {
+        if (pageIdx < 0 || pageIdx >= m_mergedPages.size()) return;
+        if (!m_mergedPages[pageIdx].hasImage) return;
+
+        if (m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx != pageIdx) {
+            syncCurrentPageToMergedData();
+        }
+
+        QString savedAmp = m_currentAmpPath;
+        const MergedPageData &pg = m_mergedPages[pageIdx];
+        const double targetScale = pg.scale;
+        const bool targetFit     = pg.fitToWindow;
+        const int targetH        = pg.hScroll;
+        const int targetV        = pg.vScroll;
+
+        m_currentMergedPageIdx = -1;
+
+        m_suppressDpiPrompt = true;
+        loadImageFromPath(pg.imagePath);
+        m_suppressDpiPrompt = false;
+        if (!m_pixmapItem) return;
+
+        m_currentAmpPath = savedAmp;
+        m_currentOpenedFilePath = pg.sourcePath;
+
+        if (pg.dpiX > 0.0 && pg.dpiY > 0.0) {
+            m_fileDetectedDpiX = pg.dpiX;
+            m_fileDetectedDpiY = pg.dpiY;
+            applyEffectiveDpi();
+        }
+
+        QSignalBlocker comboBlocker(m_schemeCombo);
+        if (pg.schemeIndex >= 0 && pg.schemeIndex < m_schemeCombo->count()) {
+            m_schemeCombo->setCurrentIndex(pg.schemeIndex);
+        }
+        comboBlocker.unblock();
+        m_prevSchemeIdx = m_schemeCombo->currentIndex();
+
+        clearMarkers();
+        for (const QPointF &pt : pg.points) {
+            addMarkerAt(pt);
+        }
+        clearUndoHistory();
+        m_currentMergedPageIdx = pageIdx;
+
+        recalculateMergedRanges();
+        rebuildMarkerNumbers();
+        updateGroupList();
+
+        if (focusGlobalSampleIdx >= 0 && focusGlobalSampleIdx < m_groupList->count()) {
+            m_groupList->setCurrentRow(focusGlobalSampleIdx);
+            m_groupList->scrollToItem(m_groupList->item(focusGlobalSampleIdx));
+
+            int localIdx = focusGlobalSampleIdx - m_mergedPages[pageIdx].startSampleIndex;
+            QPointF focusPt;
+            bool hasPt = false;
+            if (localIdx >= 0 && localIdx < m_samples.size()) {
+                const SampleGroup &grp = m_samples[localIdx];
+                int p6Slot = (grp.wingMarkers.size() == 3) ? 1 : (grp.wingMarkers.size() == 7) ? 4 : 5;
+                if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
+                    focusPt = grp.wingMarkers[p6Slot]->pos();
+                    hasPt = true;
+                } else {
+                    for (MarkerItem *m : grp.wingMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+                    if (!hasPt) for (MarkerItem *m : grp.probMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+                }
+            }
+
+            if (!targetFit && targetScale > 0.0) {
+                m_fitToWindow = false;
+                m_scale = targetScale;
+                applyTransform();
+                updateZoomActions();
+            } else {
+                resetZoom();
+            }
+
+            if (hasPt) {
+                m_fitToWindow = false;
+                centerOnClamped(focusPt);
+                QTimer::singleShot(0, this, [this, focusPt]() {
+                    if (m_pixmapItem && m_view) centerOnClamped(focusPt);
+                    updateCanvasNavButtons();
+                });
+            }
+        } else {
+            if (!targetFit && targetScale > 0.0) {
+                m_fitToWindow = false;
+                m_scale = targetScale;
+                applyTransform();
+                updateZoomActions();
+                QTimer::singleShot(0, this, [this, targetH, targetV]() {
+                    if (!m_view) return;
+                    m_view->horizontalScrollBar()->setValue(targetH);
+                    m_view->verticalScrollBar()->setValue(targetV);
+                    updateCanvasNavButtons();
+                });
+            } else {
+                resetZoom();
+            }
+        }
+
+        syncCurrentPageToMergedData();
+
+        if (m_view) m_view->setFocus();
+        updateBottomConsoleContext();
+        updateTopConsoleForSample(focusGlobalSampleIdx >= 0 ? (focusGlobalSampleIdx - m_mergedPages[pageIdx].startSampleIndex) : -1);
+        updateCanvasNavButtons();
+        QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
+    }
+
+
+    void MainWindow::navigateMergedPage(int delta)
+    {
+        if (m_batchMode != BatchMode::Merge || m_mergedPages.isEmpty()) return;
+        int idx = m_currentMergedPageIdx;
+        while (true) {
+            idx += delta;
+            if (idx < 0 || idx >= m_mergedPages.size()) return;
+            if (m_mergedPages[idx].hasImage) {
+                loadMergedPage(idx);
+                return;
+            }
+        }
+    }
+
+    void MainWindow::startSeparateMode(const QStringList &filePaths)
+    {
+        QStringList validFiles;
+        QStringList skippedNames;
+
+        auto hasValidImageFile = [](const QString &baseDir, QString imgPath) -> bool {
+            if (imgPath.isEmpty()) return false;
+            if (!QFileInfo::exists(imgPath)) {
+                QString fb = baseDir + "/" + QFileInfo(imgPath).fileName();
+                if (QFileInfo::exists(fb)) imgPath = fb;
+            }
+            return QFileInfo::exists(imgPath) && !QImageReader::imageFormat(imgPath).isEmpty();
+        };
+
+        for (const QString &path : filePaths) {
+            const QString fileName = QFileInfo(path).fileName();
+            const QString baseDir  = QFileInfo(path).absolutePath();
+
+            if (path.endsWith(".tps", Qt::CaseInsensitive)) {
+                skippedNames.append(fileName + " (формат TPS не содержит изображения)");
+                continue;
+            }
+
+            if (path.endsWith(".amp", Qt::CaseInsensitive)) {
+                QFile f(path);
+                bool ok = false;
+                if (f.open(QIODevice::ReadOnly)) {
+                    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+                    f.close();
+                    if (doc.isObject()) {
+                        QJsonObject root = doc.object();
+                        if (root.value("type").toString() == "merged" || root.contains("pages")) {
+                            QJsonArray pagesArr = root.value("pages").toArray();
+                            for (const QJsonValue &pv : pagesArr) {
+                                if (hasValidImageFile(baseDir, pv.toObject().value("imagePath").toString())) {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            ok = hasValidImageFile(baseDir, root.value("imagePath").toString());
+                        }
+                    }
+                }
+                if (!ok) {
+                    skippedNames.append(fileName + " (отсутствует файл изображения)");
+                    continue;
+                }
+                validFiles.append(path);
+                continue;
+            }
+
+            if (path.endsWith(".aek", Qt::CaseInsensitive)) {
+                QFile f(path);
+                bool ok = false;
+                if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                    QTextStream in(&f);
+                    if (!in.atEnd()) {
+                        QString imgPath = in.readLine().trimmed();
+                        ok = hasValidImageFile(baseDir, imgPath);
+                    }
+                    f.close();
+                }
+                if (!ok) {
+                    skippedNames.append(fileName + " (отсутствует файл изображения)");
+                    continue;
+                }
+                validFiles.append(path);
+                continue;
+            }
+
+            if (!QImageReader::imageFormat(path).isEmpty()) {
+                validFiles.append(path);
+            } else {
+                skippedNames.append(fileName + " (неподдерживаемый формат)");
+            }
+        }
+
+        if (!skippedNames.isEmpty()) {
+            QMessageBox::warning(
+                this,
+                "Исключение файлов без изображения",
+                QString("В режиме раздельной пакетной обработки следующие файлы не могут быть обработаны, "
+                        "так как для них отсутствует графический файл, и были удалены из списка:\n\n• %1")
+                .arg(skippedNames.join("\n• "))
+            );
+        }
+
+        if (validFiles.isEmpty()) {
+            return;
+        }
+
+        m_batchMode = BatchMode::Separate;
+        m_mergedPages.clear();
+        m_currentMergedPageIdx = -1;
+        m_separateInnerPages.clear();
+        m_currentSeparateInnerIdx = -1;
+        m_separateFiles = validFiles;
+        m_separateViewStates = QVector<SeparateViewState>(validFiles.size());
+        m_currentSeparateIdx = -1;
+        setFileDirty(false);
+        m_isSavedMergedFile = false;
+        loadSeparateFile(0);
+    }
+
+
+    void MainWindow::syncCurrentInnerPageToSeparateData()
+    {
+        if (m_batchMode != BatchMode::Separate || m_separateInnerPages.isEmpty()) return;
+        if (m_currentSeparateInnerIdx < 0 || m_currentSeparateInnerIdx >= m_separateInnerPages.size()) return;
+        if (!m_pixmapItem) return;
+
+        MergedPageData &pg = m_separateInnerPages[m_currentSeparateInnerIdx];
+        pg.schemeIndex = m_schemeCombo ? m_schemeCombo->currentIndex() : pg.schemeIndex;
+        pg.dpiX = m_imageDpiX;
+        pg.dpiY = m_imageDpiY;
+        pg.points.clear();
+        for (MarkerItem *m : m_markers) {
+        if (m) pg.points.append(m->pos());
+        }
+        pg.sampleCount = m_samples.size();
+        pg.scale = m_scale;
+        pg.fitToWindow = m_fitToWindow;
+        if (m_view) {
+        pg.hScroll = m_view->horizontalScrollBar()->value();
+        pg.vScroll = m_view->verticalScrollBar()->value();
+        }
+        }
+        void MainWindow::loadSeparateInnerPage(int pageIdx)
+        {
+        if (pageIdx < 0 || pageIdx >= m_separateInnerPages.size()) return;
+        if (!m_separateInnerPages[pageIdx].hasImage) return;
+        if (m_currentSeparateInnerIdx >= 0 && m_currentSeparateInnerIdx != pageIdx) {
+        syncCurrentInnerPageToSeparateData();
+        }
+        QString savedAmp = m_currentAmpPath;
+        const MergedPageData &pg = m_separateInnerPages[pageIdx];
+        const double targetScale = pg.scale;
+        const bool targetFit     = pg.fitToWindow;
+        const int targetH        = pg.hScroll;
+        const int targetV        = pg.vScroll;
+        m_currentSeparateInnerIdx = -1;
+        m_suppressDpiPrompt = true;
+        loadImageFromPath(pg.imagePath);
+        m_suppressDpiPrompt = false;
+        if (!m_pixmapItem) return;
+        m_currentAmpPath = savedAmp;
+        m_currentOpenedFilePath = m_separateFiles[m_currentSeparateIdx];
+        if (pg.dpiX > 0.0 && pg.dpiY > 0.0) {
+        m_fileDetectedDpiX = pg.dpiX;
+        m_fileDetectedDpiY = pg.dpiY;
+        applyEffectiveDpi();
+        }
+        QSignalBlocker comboBlocker(m_schemeCombo);
+        if (pg.schemeIndex >= 0 && pg.schemeIndex < m_schemeCombo->count()) {
+        m_schemeCombo->setCurrentIndex(pg.schemeIndex);
+        }
+        comboBlocker.unblock();
+        m_prevSchemeIdx = m_schemeCombo->currentIndex();
+        clearMarkers();
+        for (const QPointF &pt : pg.points) {
+        addMarkerAt(pt);
+        }
+        clearUndoHistory();
+        m_currentSeparateInnerIdx = pageIdx;
+        if (!targetFit && targetScale > 0.0) {
+        m_fitToWindow = false;
+        m_scale = targetScale;
+        applyTransform();
+        updateZoomActions();
+
+        QTimer::singleShot(0, this, [this, targetH, targetV]() {if (!m_view) return;
+        m_view->horizontalScrollBar()->setValue(targetH);
+        m_view->verticalScrollBar()->setValue(targetV);
+        });
+        } else {
+        resetZoom();
+        }
+        rebuildMarkerNumbers();
+        updateGroupList();
+        if (m_view) m_view->setFocus();
+        updateBottomConsoleContext();
+        updateTopConsoleForSample(-1);
+        updateCanvasNavButtons();
+        QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
+        }
+        void MainWindow::navigateSeparateInnerPage(int delta)
+        {
+        if (m_batchMode != BatchMode::Separate || m_separateInnerPages.isEmpty()) return;
+        int idx = m_currentSeparateInnerIdx;
+        while (true) {
+        idx += delta;
+        if (idx < 0 || idx >= m_separateInnerPages.size()) return;
+        if (m_separateInnerPages[idx].hasImage) {
+        loadSeparateInnerPage(idx);
+        return;
+        }
+        }
+        }
+        void MainWindow::loadSeparateFile(int idx)
+        {
+        if (idx < 0 || idx >= m_separateFiles.size()) return;
+        if (m_currentSeparateIdx >= 0 && m_currentSeparateIdx < m_separateViewStates.size() && m_pixmapItem && m_view) {
+            SeparateViewState &st = m_separateViewStates[m_currentSeparateIdx];
+            st.scale = m_scale;
+            st.fitToWindow = m_fitToWindow;
+            st.hScroll = m_view->horizontalScrollBar()->value();
+            st.vScroll = m_view->verticalScrollBar()->value();
+            st.valid = true;
+        }
+        if (m_currentSeparateIdx >= 0 && !m_separateInnerPages.isEmpty()) {
+            syncCurrentInnerPageToSeparateData();
+        }
+        if (m_currentSeparateIdx >= 0 && m_currentFileDirty && m_pixmapItem && (!m_currentImagePath.isEmpty() || !m_separateInnerPages.isEmpty())) {
+            auto ans = QMessageBox::question(
+                this,
+                "Сохранение изменений",
+                QString("Сохранить изменения для файла «%1» перед переходом к следующему?")
+                .arg(QFileInfo(m_separateFiles[m_currentSeparateIdx]).fileName()),
+                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+                QMessageBox::Yes
+            );
+            if (ans == QMessageBox::Cancel) return;
+            if (ans == QMessageBox::Yes) {
+                saveFile();
+                if (m_currentFileDirty) return; // Если пользователь отменил окно «Сохранить как...»
+            } else {
+                setFileDirty(false);
+            }
+        }
+
+
+        m_currentSeparateIdx = idx;
+        setFileDirty(false);
+        m_separateInnerPages.clear();
+        m_currentSeparateInnerIdx = -1;
+        const QString &filePath = m_separateFiles[idx];
+        if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly)) {
+        QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        f.close();
+        if (doc.isObject() && (doc.object().value("type").toString() == "merged" || doc.object().contains("pages"))) {
+        QJsonArray pagesArr = doc.object().value("pages").toArray();
+        for (const QJsonValue &pv : pagesArr) {
+        QJsonObject po = pv.toObject();
+        MergedPageData pg;
+        pg.sourcePath = po["sourcePath"].toString(filePath);
+        pg.imagePath = po["imagePath"].toString();
+        if (!pg.imagePath.isEmpty() && !QFileInfo::exists(pg.imagePath)) {
+        QString fb = QFileInfo(filePath).absolutePath() + "/" + QFileInfo(pg.imagePath).fileName();
+        if (QFileInfo::exists(fb)) pg.imagePath = fb;
+        }
+        pg.hasImage = (!pg.imagePath.isEmpty() && QFileInfo::exists(pg.imagePath) && !QImageReader::imageFormat(pg.imagePath).isEmpty());
+        pg.schemeIndex = po["schemeIndex"].toInt(4);
+        pg.dpiX = po["dpiX"].toDouble(0.0);
+        pg.dpiY = po["dpiY"].toDouble(0.0);
+        pg.scale = po["scale"].toDouble(1.0);
+        pg.fitToWindow = po["fitToWindow"].toBool(true);
+        pg.hScroll = po["hScroll"].toInt(0);
+        pg.vScroll = po["vScroll"].toInt(0);
+        for (const QJsonValue &mv : po["markers"].toArray()) {
+        QJsonObject mo = mv.toObject();
+        pg.points.append(QPointF(mo["x"].toDouble(), mo["y"].toDouble()));
+        }
+        m_separateInnerPages.append(pg);
+        }
+        m_currentAmpPath = filePath;
+        m_currentOpenedFilePath = filePath;
+        int firstImg = -1;
+        for (int i = 0; i < m_separateInnerPages.size(); ++i) {
+        if (m_separateInnerPages[i].hasImage) {
+        firstImg = i;
+        break;
+        }
+        }
+        if (firstImg >= 0) {
+        loadSeparateInnerPage(firstImg);
+        } else {
+        closeImage();
+        m_currentOpenedFilePath = filePath;
+        showPlaceholderImage();
+        updateBottomConsoleContext();
+        updateCanvasNavButtons();
+        }
+        return;
+        }
+        }
+        }
+        if (filePath.endsWith(".tps", Qt::CaseInsensitive)) {
+        loadTpsFromPath(filePath);
+        } else if (filePath.endsWith(".aek", Qt::CaseInsensitive)) {
+        loadAekFromPath(filePath);
+        } else if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
+        loadAmpFromPath(filePath);
+        } else if (!QImageReader::imageFormat(filePath).isEmpty()) {
+        loadImageFromPath(filePath);
+        }
+        if (idx >= 0 && idx < m_separateViewStates.size() && m_separateViewStates[idx].valid && m_pixmapItem && m_view) {
+        const SeparateViewState st = m_separateViewStates[idx];
+        QTimer::singleShot(0, this, [this, st]() {
+        if (!m_pixmapItem || !m_view) return;
+        if (!st.fitToWindow && st.scale > 0.0) {
+        m_fitToWindow = false;
+        m_scale = st.scale;
+        applyTransform();
+        updateZoomActions();
+        m_view->horizontalScrollBar()->setValue(st.hScroll);
+        m_view->verticalScrollBar()->setValue(st.vScroll);
+        } else {
+        resetZoom();
+        }
+        });
+        }
+        if (m_view) m_view->setFocus();
+        updateBottomConsoleContext();
+        updateCanvasNavButtons();
+        QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
+
+        }
+        void MainWindow::navigateSeparateFile(int delta)
+        {
+        if (m_batchMode != BatchMode::Separate || m_separateFiles.isEmpty()) return;
+        int nextIdx = m_currentSeparateIdx + delta;
+        if (nextIdx < 0 || nextIdx >= m_separateFiles.size()) return;
+        loadSeparateFile(nextIdx);
+        }
+        bool MainWindow::canNavigateMerged(int delta) const
+        {
+        if (m_batchMode != BatchMode::Merge || m_mergedPages.isEmpty()) return false;
+        int idx = m_currentMergedPageIdx;
+        while (true) {
+        idx += delta;
+        if (idx < 0 || idx >= m_mergedPages.size()) return false;
+        if (m_mergedPages[idx].hasImage) return true;
+        }
+        }
+        bool MainWindow::canNavigateSeparate(int delta) const
+        {
+        if (m_batchMode != BatchMode::Separate || m_separateFiles.isEmpty()) return false;
+        int nextIdx = m_currentSeparateIdx + delta;
+        return (nextIdx >= 0 && nextIdx < m_separateFiles.size());
+        }
+        bool MainWindow::canNavigateSeparateInner(int delta) const
+        {
+        if (m_batchMode != BatchMode::Separate || m_separateInnerPages.isEmpty()) return false;
+        int idx = m_currentSeparateInnerIdx;
+        while (true) {
+        idx += delta;
+        if (idx < 0 || idx >= m_separateInnerPages.size()) return false;
+        if (m_separateInnerPages[idx].hasImage) return true;
+        }
+        }
+        void MainWindow::setupCanvasNavButtons()
+        {
+        if (!m_view || !m_view->viewport()) return;
+        class StylishNavArrowButton : public QToolButton {
+        public:
+        enum Direction { Left, Right, Up, Down };
+        StylishNavArrowButton(Direction dir, QWidget *parent)
+        : QToolButton(parent), m_dir(dir)
+        {
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::NoFocus);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setMouseTracking(true);
+        if (m_dir == Left || m_dir == Right) {
+        setFixedSize(40, 72);
+        } else {
+        setFixedSize(72, 40);
+        }
+        hide();
+        }
+        protected:
+        void enterEvent(QEnterEvent *e) override {
+        m_hovered = true;
+        update();
+        QToolButton::enterEvent(e);
+        }
+        void leaveEvent(QEvent *e) override {
+        m_hovered = false;
+        m_pressed = false;
+        update();
+        QToolButton::leaveEvent(e);
+        }
+        void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton) {
+        m_pressed = true;
+        update();
+        }
+        QToolButton::mousePressEvent(e);
+        }
+        void mouseReleaseEvent(QMouseEvent *e) override {
+        m_pressed = false;
+        update();
+        QToolButton::mouseReleaseEvent(e);
+        }
+        void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QRectF r = rect().adjusted(3, 3, -3, -3);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, m_hovered ? 75 : 45));
+        p.drawRoundedRect(r.translated(0, 2), 14, 14);
+        QColor bg = m_pressed ? QColor(0, 120, 215, 225)
+        : m_hovered ? QColor(32, 34, 40, 205)
+        : QColor(32, 34, 40, 130);
+        QColor border = m_hovered ? QColor(255, 255, 255, 190)
+        : QColor(255, 255, 255, 95);
+        p.setPen(QPen(border, 1.4));
+        p.setBrush(bg);
+        p.drawRoundedRect(r, 14, 14);
+        QPen arrowPen(QColor(255, 255, 255, m_hovered ? 255 : 220), 2.6,
+        Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(arrowPen);
+        p.setBrush(Qt::NoBrush);
+        QPointF c = r.center();
+        const double sz = 8.0;
+        QPainterPath path;
+        if (m_dir == Left) {
+        path.moveTo(c.x() + sz * 0.45, c.y() - sz);
+        path.lineTo(c.x() - sz * 0.55, c.y());
+        path.lineTo(c.x() + sz * 0.45, c.y() + sz);
+        } else if (m_dir == Right) {
+        path.moveTo(c.x() - sz * 0.45, c.y() - sz);
+        path.lineTo(c.x() + sz * 0.55, c.y());
+        path.lineTo(c.x() - sz * 0.45, c.y() + sz);
+        } else if (m_dir == Up) {
+        path.moveTo(c.x() - sz, c.y() + sz * 0.45);
+        path.lineTo(c.x(),      c.y() - sz * 0.55);
+        path.lineTo(c.x() + sz, c.y() + sz * 0.45);
+        } else {
+        path.moveTo(c.x() - sz, c.y() - sz * 0.45);
+        path.lineTo(c.x(),      c.y() + sz * 0.55);
+        path.lineTo(c.x() + sz, c.y() - sz * 0.45);
+        }
+        p.drawPath(path);
+        }
+        private:
+        Direction m_dir;
+        bool m_hovered = false;
+        bool m_pressed = false;
+        };
+        m_navLeftBtn  = new StylishNavArrowButton(StylishNavArrowButton::Left,  m_view);
+        m_navRightBtn = new StylishNavArrowButton(StylishNavArrowButton::Right, m_view);
+        m_navUpBtn    = new StylishNavArrowButton(StylishNavArrowButton::Up,    m_view);
+        m_navDownBtn  = new StylishNavArrowButton(StylishNavArrowButton::Down,  m_view);
+
+        connect(m_navLeftBtn, &QToolButton::clicked, this, [this]() {
+            if (m_batchMode == BatchMode::Merge) navigateMergedPage(-1);
+            else if (m_batchMode == BatchMode::Separate) navigateSeparateFile(-1);
+        });
+        connect(m_navRightBtn, &QToolButton::clicked, this, [this]() {
+            if (m_batchMode == BatchMode::Merge) navigateMergedPage(1);
+            else if (m_batchMode == BatchMode::Separate) navigateSeparateFile(1);
+        });
+        connect(m_navUpBtn, &QToolButton::clicked, this, [this]() {
+            if (m_batchMode == BatchMode::Separate) navigateSeparateInnerPage(-1);
+        });
+        connect(m_navDownBtn, &QToolButton::clicked, this, [this]() {
+            if (m_batchMode == BatchMode::Separate) navigateSeparateInnerPage(1);
+        });
+
+        }
+        void MainWindow::updateCanvasNavButtons()
+        {
+        if (!m_navLeftBtn || !m_navRightBtn || !m_navUpBtn || !m_navDownBtn || !m_view || !m_view->viewport()) {
+        return;
+        }
+        bool showLeft = false;
+        bool showRight = false;
+        bool showUp = false;
+        bool showDown = false;
+        if (m_batchMode == BatchMode::Merge) {
+        showLeft  = canNavigateMerged(-1);
+        showRight = canNavigateMerged(1);
+        } else if (m_batchMode == BatchMode::Separate) {
+        showLeft  = canNavigateSeparate(-1);
+        showRight = canNavigateSeparate(1);
+        showUp    = canNavigateSeparateInner(-1);
+        showDown  = canNavigateSeparateInner(1);
+        }
+
+        const QRect vpRect = m_view->viewport()->geometry();
+        const int margin = 14;
+        m_navLeftBtn->move(vpRect.left() + margin,
+                           vpRect.top() + (vpRect.height() - m_navLeftBtn->height()) / 2);
+        m_navRightBtn->move(vpRect.right() - m_navRightBtn->width() - margin + 1,
+                            vpRect.top() + (vpRect.height() - m_navRightBtn->height()) / 2);
+        m_navUpBtn->move(vpRect.left() + (vpRect.width() - m_navUpBtn->width()) / 2,
+                         vpRect.top() + margin);
+        m_navDownBtn->move(vpRect.left() + (vpRect.width() - m_navDownBtn->width()) / 2,
+                           vpRect.bottom() - m_navDownBtn->height() - margin + 1);
+        m_navLeftBtn->setVisible(showLeft);
+        m_navRightBtn->setVisible(showRight);
+        m_navUpBtn->setVisible(showUp);
+        m_navDownBtn->setVisible(showDown);
+        if (showLeft)  m_navLeftBtn->raise();
+        if (showRight) m_navRightBtn->raise();
+        if (showUp)    m_navUpBtn->raise();
+        if (showDown)  m_navDownBtn->raise();
+        }
+
+        void MainWindow::renderBottomConsoleFlow(const QVector<ConsoleSegment> &segments)
+        {
+            if (!m_bottomConsoleLabel) return;
+
+            QVector<ConsoleSegment> items;
+            for (const ConsoleSegment &seg : segments) {
+                if (!seg.html.trimmed().isEmpty()) {
+                    items.append(seg);
+                }
+            }
+            if (items.isEmpty()) {
+                m_bottomConsoleLabel->clear();
+                return;
+            }
+
+            int availW = m_bottomConsoleLabel->width() - 20;
+            if (availW <= 100) {
+                availW = qMax(400, width() - 24);
+            }
+
+            QFontMetrics fm(m_bottomConsoleLabel->font());
+            const int gapPx = 22;
+
+            auto measureHtmlWidth = [&](const QString &rawHtml) -> int {
+                QString plain = rawHtml;
+                plain.replace(QRegularExpression("<br\\s*/?>", QRegularExpression::CaseInsensitiveOption), "\n");
+                plain.replace("&nbsp;", " ");
+                plain.replace("&#9668;", "◄");
+                plain.replace("&#9658;", "►");
+                plain.remove(QRegularExpression("<[^>]*>"));
+                int maxW = 0;
+                for (const QString &line : plain.split('\n')) {
+                    maxW = qMax(maxW, fm.horizontalAdvance(line));
+                }
+                return maxW + 10; // запас на внутренние отступы плашек
+            };
+
+            QVector<int> itemWidths(items.size());
+            for (int i = 0; i < items.size(); ++i) {
+                itemWidths[i] = measureHtmlWidth(items[i].html);
+            }
+
+            // Разбиваем элементы по строкам так, чтобы в каждой строке умещалось максимум блоков
+            QVector<QVector<int>> rows;
+            QVector<int> curRow;
+            int curRowW = 0;
+
+            for (int i = 0; i < items.size(); ++i) {
+                int needed = itemWidths[i] + (curRow.isEmpty() ? 0 : gapPx);
+                if (!curRow.isEmpty() && curRowW + needed > availW) {
+                    rows.append(curRow);
+                    curRow.clear();
+                    curRowW = 0;
+                    needed = itemWidths[i];
+                }
+                curRow.append(i);
+                curRowW += needed;
+            }
+            if (!curRow.isEmpty()) {
+                rows.append(curRow);
+            }
+
+            QString fullHtml;
+            for (int r = 0; r < rows.size(); ++r) {
+                const QVector<int> &rowIdx = rows[r];
+                int count = rowIdx.size();
+
+                int sumW = 0;
+                for (int idx : rowIdx) sumW += qMax(20, itemWidths[idx]);
+
+                QVector<int> pcts(count, 100);
+                if (count > 1 && sumW > 0) {
+                    int usedPct = 0;
+                    for (int k = 0; k < count; ++k) {
+                        if (k == count - 1) {
+                            pcts[k] = qMax(5, 100 - usedPct);
+                        } else {
+                            pcts[k] = qMax(5, qRound(100.0 * itemWidths[rowIdx[k]] / sumW));
+                            usedPct += pcts[k];
+                        }
+                    }
+                }
+
+                QString cells;
+                for (int k = 0; k < count; ++k) {
+                    int idx = rowIdx[k];
+                    QString alignStr = "left";
+                    if (count == 1) {
+                        alignStr = (items[idx].align == Qt::AlignRight) ? "right"
+                                 : (items[idx].align == Qt::AlignHCenter) ? "center" : "left";
+                    } else if (k == count - 1) {
+                        alignStr = "right";
+                    } else if (k > 0) {
+                        alignStr = "center";
+                    }
+
+                    QString padStyle;
+                    if (count > 1) {
+                        if (k == 0) padStyle = "padding-right: 10px;";
+                        else if (k == count - 1) padStyle = "padding-left: 10px;";
+                        else padStyle = "padding: 0 10px;";
+                    }
+
+                    QString cellHtml = items[idx].html;
+                    cellHtml.replace("\n", "<br>");
+
+                    cells += QString("<td width='%1%' align='%2' valign='middle' style='%3'>%4</td>")
+                            .arg(pcts[k])
+                            .arg(alignStr, padStyle, cellHtml);
+                }
+
+                QString topMargin = (r > 0) ? " style='margin-top: 2px;'" : "";
+                fullHtml += QString("<table width='100%' border='0' cellspacing='0' cellpadding='0'%1><tr>%2</tr></table>")
+                        .arg(topMargin, cells);
+            }
+
+            m_bottomConsoleLabel->setText(fullHtml);
+        }
+
+        void MainWindow::setBottomConsoleSections(const QString &left, const QString &center, const QString &right)
+        {
+            renderBottomConsoleFlow({
+                { left,   Qt::AlignLeft },
+                { center, Qt::AlignHCenter },
+                { right,  Qt::AlignRight }
+            });
+        }
+
+        QString MainWindow::autosaveFilePath() const
+        {
+            const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+            QDir().mkpath(configDir);
+            return configDir + "/autosave_recovery.amp";
+        }
+
+        QString MainWindow::sessionLockFilePath() const
+        {
+            const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+            QDir().mkpath(configDir);
+            return configDir + "/session.lock";
+        }
+
+        void MainWindow::updateAutosaveTimer()
+        {
+            if (!m_autosaveTimer) return;
+            if (m_autosaveDisabled || !m_currentFileDirty) {
+                m_autosaveTimer->stop();
+            } else if (!m_autosaveTimer->isActive()) {
+                m_autosaveTimer->start(qMax(5, m_autosaveIntervalSec) * 1000);
+            }
+        }
+        void MainWindow::setFileDirty(bool dirty)
+        {
+            m_currentFileDirty = dirty;
+            if (dirty) {
+                updateAutosaveTimer();
+            } else {
+                if (m_autosaveTimer) m_autosaveTimer->stop();
+                clearSessionLock();
+            }
+        }
+
+        void MainWindow::clearSessionLock()
+        {
+            QFile::remove(sessionLockFilePath());
+            QFile::remove(autosaveFilePath());
+        }
+
+        void MainWindow::performAutosave()
+        {
+            if (m_autosaveDisabled || !m_currentFileDirty) {
+                if (m_autosaveTimer) m_autosaveTimer->stop();
+                return;
+            }
+
+            bool hasWork = (!m_markers.isEmpty() || !m_samples.isEmpty())
+                    || (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+                    || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty());
+            if (!hasWork) return;
+
+            if (writeAmpToPath(autosaveFilePath())) {
+                QFile lockFile(sessionLockFilePath());
+                if (lockFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                    lockFile.write("active");
+                    lockFile.close();
+                }
+            }
+        }
+
+        void MainWindow::checkAndRestoreCrashSession()
+        {
+            const QString lockPath = sessionLockFilePath();
+            const QString recoveryPath = autosaveFilePath();
+
+            if (!QFileInfo::exists(lockPath) || !QFileInfo::exists(recoveryPath)) {
+                clearSessionLock();
+                return;
+            }
+
+            auto ans = QMessageBox::question(
+                this,
+                "Восстановление сеанса",
+                "Предыдущий сеанс был закончен не корректно. Восстановить предыдущий сеанс из резервной копии?",
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::Yes
+            );
+
+            if (ans == QMessageBox::Yes) {
+                loadAmpFromPath(recoveryPath);
+                m_currentAmpPath.clear();
+                m_isSavedMergedFile = false;
+                if (!m_currentImagePath.isEmpty()) {
+                    m_currentOpenedFilePath = m_currentImagePath;
+                } else if (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty()) {
+                    m_currentOpenedFilePath = m_mergedPages.first().sourcePath;
+                }
+                updateBottomConsoleContext();
+                setFileDirty(true);
+                setTopConsoleText("Предыдущий сеанс восстановлен из резервной копии. Сохраните файл (Ctrl+S).");
+            }
+
+
+            QFile::remove(lockPath);
+        }
+
+        UndoSnapshot MainWindow::captureUndoSnapshot() const
+        {
+            UndoSnapshot snap;
+            snap.schemeIndex = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+            snap.samples.reserve(m_samples.size());
+
+            for (const SampleGroup &grp : m_samples) {
+                UndoSampleState st;
+                st.lastWingBadgePos = grp.lastWingBadgePos;
+                st.hasLastWingPos = grp.hasLastWingPos;
+
+                st.wingPts.resize(grp.wingMarkers.size());
+                st.hasWingPt.resize(grp.wingMarkers.size(), false);
+                for (int i = 0; i < grp.wingMarkers.size(); ++i) {
+                    if (grp.wingMarkers[i]) {
+                        st.wingPts[i] = grp.wingMarkers[i]->pos();
+                        st.hasWingPt[i] = true;
+                    }
+                }
+
+                st.probPts.resize(grp.probMarkers.size());
+                st.hasProbPt.resize(grp.probMarkers.size(), false);
+                for (int j = 0; j < grp.probMarkers.size(); ++j) {
+                    if (grp.probMarkers[j]) {
+                        st.probPts[j] = grp.probMarkers[j]->pos();
+                        st.hasProbPt[j] = true;
+                    }
+                }
+
+                snap.samples.append(st);
+            }
+            return snap;
+        }
+
+        void MainWindow::pushUndoSnapshot(const UndoSnapshot &snap)
+        {
+            if (m_isRestoringUndo || !m_pixmapItem) return;
+            m_undoStack.append(snap);
+            if (m_undoStack.size() > kMaxUndoSteps) {
+                m_undoStack.removeFirst();
+            }
+            m_redoStack.clear();
+            updateUndoRedoActions();
+        }
+
+        void MainWindow::restoreUndoSnapshot(const UndoSnapshot &snap)
+        {
+            if (!m_pixmapItem) return;
+            m_isRestoringUndo = true;
+
+            clearMarkerSelection();
+            m_hasFirstAnchor = false;
+            if (m_anchorPreviewItem) m_anchorPreviewItem->setVisible(false);
+
+            for (MarkerItem *m : m_markers) {
+                if (m) {
+                    m_scene->removeItem(m);
+                    delete m;
+                }
+            }
+            m_markers.clear();
+            m_samples.clear();
+
+            if (m_schemeCombo && snap.schemeIndex >= 0 && snap.schemeIndex < m_schemeCombo->count()) {
+                QSignalBlocker b(m_schemeCombo);
+                m_schemeCombo->setCurrentIndex(snap.schemeIndex);
+                m_prevSchemeIdx = snap.schemeIndex;
+            }
+
+            QPointF offset(m_markerOffsetX, m_markerOffsetY);
+            for (const UndoSampleState &st : snap.samples) {
+                SampleGroup grp;
+                ensureSampleSlots(grp);
+                grp.lastWingBadgePos = st.lastWingBadgePos;
+                grp.hasLastWingPos = st.hasLastWingPos;
+
+                int wLim = qMin(grp.wingMarkers.size(), st.wingPts.size());
+                for (int i = 0; i < wLim; ++i) {
+                    if (i < st.hasWingPt.size() && st.hasWingPt[i]) {
+                        auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+                        m->setPos(st.wingPts[i]);
+                        m_scene->addItem(m);
+                        grp.wingMarkers[i] = m;
+                    }
+                }
+
+                int pLim = qMin(grp.probMarkers.size(), st.probPts.size());
+                for (int j = 0; j < pLim; ++j) {
+                    if (j < st.hasProbPt.size() && st.hasProbPt[j]) {
+                        auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
+                        m->setPos(st.probPts[j]);
+                        m_scene->addItem(m);
+                        grp.probMarkers[j] = m;
+                    }
+                }
+
+                if (!grp.isEmpty()) {
+                    m_samples.append(grp);
+                }
+            }
+
+            rebuildMarkerNumbers();
+            setWorkMode(m_workMode);
+            updateGroupList();
+            setFileDirty(true);
+            hideAnalysisTabs();
+            if (m_batchMode == BatchMode::Merge) {
+                syncCurrentPageToMergedData();
+            } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                syncCurrentInnerPageToSeparateData();
+            }
+            updateTopConsoleForSample(-1);
+            updateUndoRedoActions();
+
+            m_isRestoringUndo = false;
+        }
+
+        void MainWindow::undo()
+        {
+            if (!m_pixmapItem || m_undoStack.isEmpty()) return;
+            if (m_tabWidget && m_tabWidget->currentIndex() != 0) return;
+
+            UndoSnapshot current = captureUndoSnapshot();
+            m_redoStack.append(current);
+            if (m_redoStack.size() > kMaxUndoSteps) {
+                m_redoStack.removeFirst();
+            }
+
+            UndoSnapshot prev = m_undoStack.takeLast();
+            restoreUndoSnapshot(prev);
+           // setTopConsoleText(QString("Действие отменено (шагов в истории: %1)").arg(m_undoStack.size()));
+        }
+
+        void MainWindow::redo()
+        {
+            if (!m_pixmapItem || m_redoStack.isEmpty()) return;
+            if (m_tabWidget && m_tabWidget->currentIndex() != 0) return;
+
+            UndoSnapshot current = captureUndoSnapshot();
+            m_undoStack.append(current);
+            if (m_undoStack.size() > kMaxUndoSteps) {
+                m_undoStack.removeFirst();
+            }
+
+            UndoSnapshot next = m_redoStack.takeLast();
+            restoreUndoSnapshot(next);
+           // setTopConsoleText(QString("Действие возвращено (осталось для повтора: %1)").arg(m_redoStack.size()));
+        }
+
+        void MainWindow::clearUndoHistory()
+        {
+            m_undoStack.clear();
+            m_redoStack.clear();
+            updateUndoRedoActions();
+        }
+
+        void MainWindow::updateUndoRedoActions()
+        {
+            bool canAct = (m_pixmapItem != nullptr);
+            if (m_undoAct) m_undoAct->setEnabled(canAct && !m_undoStack.isEmpty());
+            if (m_redoAct) m_redoAct->setEnabled(canAct && !m_redoStack.isEmpty());
+        }
+
+

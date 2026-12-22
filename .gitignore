@@ -1,0 +1,33 @@
+# Папки сборки Qt Creator и CMake
+build*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Пользовательские настройки IDE
+*.user
+*.user.*
+.vscode/
+.idea/
+
+# Скомпилированные файлы и кэш qmake
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.ilk
+.qmake.stash
+*.autosave
+
+# Системные файлы ОС
+.DS_Store
+Thumbs.db
