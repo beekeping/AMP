@@ -428,6 +428,7 @@ private:
     void ensureSampleSlots(SampleGroup &grp) const;
     int findBestMissingSlot(int sampleIdx, const QPointF &scenePos, bool &outIsWing) const; 
     QString validateSampleMarkers(int sampleIdx, int resIdx) const;
+    bool confirmSaveIfDirty();//проверка изменений перед закрытием
 
     bool m_keepZoomPointAtEdges = true; // true = удерживать точку под курсором при уменьшении (с полями), false = без пустых полей
     bool m_hasFirstAnchor = false;

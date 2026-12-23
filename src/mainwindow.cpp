@@ -703,10 +703,6 @@ void MainWindow::keyPressEvent(QKeyEvent *event)
         return;
     }
 
-    if (m_tabWidget && m_tabWidget->currentIndex() == 3 && m_chartsWidget && m_chartsWidget->isFullscreen()) {
-        m_chartsWidget->exitFullscreen();
-        return;
-    }
     if (!m_tabWidget || m_tabWidget->currentIndex() == 0) {
         if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
             int delta = (event->key() == Qt::Key_Right) ? 1 : -1;
@@ -890,10 +886,15 @@ void MainWindow::loadSettings()
     }
 
 }
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (QWidget *fw = QApplication::focusWidget()) {
         fw->clearFocus();
+    }
+    if (!confirmSaveIfDirty()) {
+        event->ignore();
+        return;
     }
     clearSessionLock();
     if (m_fullscreenResultsTable != 0) {
@@ -902,7 +903,6 @@ void MainWindow::closeEvent(QCloseEvent *event)
     saveSettings();
     QMainWindow::closeEvent(event);
 }
-
 
 void MainWindow::saveSettings()
 {
@@ -2200,7 +2200,24 @@ void MainWindow::updateSampleBadges()
             QPointF baseWingPos;
             if (wingComplete) {
                 if (wingPts == 3) {
-                    baseWingPos = grp.wingMarkers[2]->pos();
+                    // В 3-точечной схеме (P5, P6, P7) восстанавливаем положение центра крыла
+                    // по опорному треугольнику P5–P6–P7 (совпадает с серединой P2–P7 в 8-точечной схеме)
+                    QPointF p5 = grp.wingMarkers[0]->pos();
+                    QPointF p6 = grp.wingMarkers[1]->pos();
+                    QPointF p7 = grp.wingMarkers[2]->pos();
+                    QPointF v57 = p7 - p5;
+                    double len57 = std::hypot(v57.x(), v57.y());
+                    if (len57 > 1e-6) {
+                        QPointF dir57 = v57 / len57;
+                        QPointF norm57(-dir57.y(), dir57.x());
+                        // Ориентируем нормаль в сторону, противоположную вершине P6 (вверх крыла)
+                        if (QPointF::dotProduct(p6 - p5, norm57) > 0.0) {
+                            norm57 = -norm57;
+                        }
+                        baseWingPos = p7 + dir57 * (len57 * 0.65) + norm57 * (len57 * 0.58);
+                    } else {
+                        baseWingPos = p7;
+                    }
                 } else if (wingPts == 7) {
                     baseWingPos = (grp.wingMarkers[1]->pos() + grp.wingMarkers[5]->pos()) * 0.5;
                 } else {
@@ -2209,6 +2226,7 @@ void MainWindow::updateSampleBadges()
                 grp.lastWingBadgePos = baseWingPos;
                 grp.hasLastWingPos = true;
             } else if (grp.hasLastWingPos) {
+
                 baseWingPos = grp.lastWingBadgePos;
             } else {
                 MarkerItem *firstProb = (grp.probMarkers.size() > 0 && grp.probMarkers[0]) ? grp.probMarkers[0]
@@ -4742,10 +4760,61 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
         localToScene.translate(-padLeft, -padTop);
         bool inv = false;
         QTransform sceneToLocal = localToScene.inverted(&inv);
+        bool probFound = false;
         if (inv) {
-            findProboscisTips(localToScene, sceneToLocal, w, h, padTop, len12, probStart, probEnd, probPixels);
+            probFound = findProboscisTips(localToScene, sceneToLocal, w, h, padTop, len12, probStart, probEnd, probPixels);
+        }
+
+        if (!probFound) {
+            QMessageBox::warning(
+                this,
+                "Хоботок не обнаружен",
+                "На изображении рядом с выбранным крылом не обнаружен хоботок.\n\n"
+                "После нажатия «ОК» программа автоматически перейдёт в режим разметки без хоботка "
+                "и расставит соответствующие метки."
+            );
+
+            int noProbSchemeIdx = (schemeIdx == 1) ? 0 : (schemeIdx == 3) ? 2 : 4;
+            if (m_schemeCombo) {
+                QSignalBlocker b(m_schemeCombo);
+                m_schemeCombo->setCurrentIndex(noProbSchemeIdx);
+            }
+            m_prevSchemeIdx = noProbSchemeIdx;
+            schemeIdx = noProbSchemeIdx;
+            needProboscis = false;
+            m_pendingDpiEstimateMode = 0;
+
+            // Если в выборке уже были образцы с хоботком — приводим существующие метки к схеме без хоботка
+            if (!m_markers.isEmpty()) {
+                int oldWing = (noProbSchemeIdx == 0) ? 3 : (noProbSchemeIdx == 2) ? 7 : 8;
+                int oldStep = oldWing + 2;
+                QVector<QPointF> trimmedPts;
+                int existingGroups = m_markers.size() / oldStep;
+                for (int g = 0; g < existingGroups; ++g) {
+                    for (int k = 0; k < oldWing; ++k) {
+                        trimmedPts.append(m_markers[g * oldStep + k]->pos());
+                    }
+                }
+                while (m_markers.size() > trimmedPts.size()) {
+                    MarkerItem *last = m_markers.takeLast();
+                    m_scene->removeItem(last);
+                    delete last;
+                }
+                m_samples.clear();
+                for (int g = 0; g < existingGroups; ++g) {
+                    SampleGroup grp;
+                    ensureSampleSlots(grp);
+                    for (int k = 0; k < oldWing; ++k) {
+                        MarkerItem *m = m_markers[g * oldWing + k];
+                        m->setPos(trimmedPts[g * oldWing + k]);
+                        grp.wingMarkers[k] = m;
+                    }
+                    m_samples.append(grp);
+                }
+            }
         }
     }
+
     QVector <QPointF>wingPoints;
     switch (schemeIdx) {
     case 2:
@@ -4998,7 +5067,30 @@ bool MainWindow::findProboscisTips(const QTransform &localToScene, const QTransf
     }
 
     double span = maxProj - minProj;
+    // Хоботок должен иметь достаточную длину относительно размера крыла (len12)
+    // и вытянутую форму (соотношение длины к толщине), иначе это фоновый шум/пылинка
+    double minExpectedSpan = len12 * 0.55;
+    if (span < minExpectedSpan) {
+        outPixels = 0;
+        return false;
+    }
+
+    double minPerp = 1e9, maxPerp = -1e9;
+    for (const QPoint &p : bestComp) {
+        double gx = p.x() - meanX;
+        double gy = (searchYStart + p.y()) - meanY;
+        double perp = gx * axisNorm.x() + gy * axisNorm.y();
+        if (perp < minPerp) minPerp = perp;
+        if (perp > maxPerp) maxPerp = perp;
+    }
+    double thickness = maxPerp - minPerp;
+    if (thickness <= 0.0 || (span / thickness) < 2.2) {
+        outPixels = 0;
+        return false;
+    }
+
     double tipBand = qBound(4.0, span * 0.03, 14.0);
+
 
     double leftPerpSum = 0.0, leftW = 0.0;
     double rightPerpSum = 0.0, rightW = 0.0;
@@ -9301,11 +9393,14 @@ void MainWindow::updateBottomConsoleContext()
 
     updateBottomConsoleFileStatus(m_currentOpenedFilePath, m_currentImagePath, m_pixmapItem != nullptr);
 }
-    void MainWindow::handleSelectedFiles(const QStringList &filePaths)
-    {
-        if (filePaths.isEmpty()) return;
-        m_lastOpenDir = QFileInfo(filePaths.first()).absolutePath();
-        saveSettings();
+
+void MainWindow::handleSelectedFiles(const QStringList &filePaths)
+{
+    if (filePaths.isEmpty()) return;
+    if (!confirmSaveIfDirty()) return;
+
+    m_lastOpenDir = QFileInfo(filePaths.first()).absolutePath();
+    saveSettings();
 
         if (filePaths.size() == 1) {
             m_batchMode = BatchMode::Single;
@@ -11089,5 +11184,51 @@ void MainWindow::updateBottomConsoleContext()
                     browser->document()->setTextWidth(browser->viewport()->width());
                 }
             });
+        }
+        bool MainWindow::confirmSaveIfDirty()
+        {
+            if (!m_currentFileDirty) return true;
+
+            bool hasWork = (!m_markers.isEmpty() || !m_samples.isEmpty())
+                    || (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+                    || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty());
+            if (!hasWork) {
+                setFileDirty(false);
+                return true;
+            }
+
+            QString docName;
+            if (m_batchMode == BatchMode::Merge) {
+                docName = m_currentAmpPath.isEmpty()
+                        ? "склеенного файла"
+                        : QString("файла «%1»").arg(QFileInfo(m_currentAmpPath).fileName());
+            } else if (!m_currentOpenedFilePath.isEmpty()) {
+                docName = QString("файла «%1»").arg(QFileInfo(m_currentOpenedFilePath).fileName());
+            } else if (!m_currentImagePath.isEmpty()) {
+                docName = QString("файла «%1»").arg(QFileInfo(m_currentImagePath).fileName());
+            } else {
+                docName = "текущего файла";
+            }
+
+            auto ans = QMessageBox::question(
+                this,
+                "Сохранение изменений",
+                QString("Файл %1 была изменен. Сохранить изменения?").arg(docName),
+                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+                QMessageBox::Yes
+            );
+
+            if (ans == QMessageBox::Cancel) {
+                return false;
+            }
+            if (ans == QMessageBox::Yes) {
+                saveFile();
+                if (m_currentFileDirty) {
+                    return false; // Пользователь отменил диалог «Сохранить как...»
+                }
+            } else {
+                setFileDirty(false);
+            }
+            return true;
         }
 
