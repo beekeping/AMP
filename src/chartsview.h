@@ -124,7 +124,7 @@ private:
 
 // Виджет-обёртка для полноэкранного графика распределения с 3D-столбцами, 3D-лентой кривой и верхней шкалой
 class FullscreenDistView : public InteractiveChartView {
-    Q_OBJECT
+
 public:
     FullscreenDistView(QChart *chart,
                        const QString &title,
@@ -149,7 +149,7 @@ private:
 
 // Виджет-обёртка для полноэкранной диаграммы рассеяния с 3D-осями, 3D-зонами пород и 3D-сферами образцов
 class FullscreenScatterView : public InteractiveChartView {
-    Q_OBJECT
+
 public:
     struct BreedZone3D {
         QString name;
@@ -258,15 +258,35 @@ public:
     PieChartSettings actualPieSettings() const { return m_actualPieSettings; }
     PieChartSettings probabilisticPieSettings() const { return m_probPieSettings; }
 
+    void setDiagramStyle(DiagramStyle style);
+    DiagramStyle diagramStyle() const { return m_diagramStyle; }
+
+    void setCurveStyle(CurveStyle style);
+    CurveStyle curveStyle() const { return m_curveStyle; }
+
+    void setBottomViewMode(BottomViewMode mode);
+    BottomViewMode bottomViewMode() const { return m_bottomMode; }
+
+    void setProboscisSplitView(bool enabled);
+    bool isProboscisSplitView() const { return m_proboscisSplitView; }
+
+    bool canToggleDiagramStyle() const;
+    bool canToggleCurveStyle() const;
+    bool canShowScatterBottom() const;
+    bool canToggleProboscisSplit() const;
+
+
 signals:
     void bottomHintChanged(const QString &leftText, const QString &rightText, const QString &secondLineCenterText = QString());
     void pieSettingsChanged(const PieChartSettings &actualCfg, const PieChartSettings &probCfg);
+    void controlsStateChanged();
 
 private:
     void rebuildAll();
     void clearLayout(QLayout *lay);
     void updateToolbarControls();
     void applyChartThemeStyle(QChart *chart) const;
+
 
     // Построение графиков
     QWidget *createDistributionPreview(int metricType); // 0=Ci, 1=DsA, 2=Hi
@@ -290,14 +310,11 @@ private:
     BottomViewMode m_bottomMode = BottomViewMode::Composition;
     DiagramStyle m_diagramStyle = DiagramStyle::Pie;
     ScatterGroup m_scatterGroup = ScatterGroup::WingOnly;
+    bool m_proboscisSplitView = false;
     FullscreenChart m_fullscreen = FullscreenChart::None;
 
-    // Панель переключателей над графиками
-    QComboBox *m_bottomModeCombo = nullptr;
-    QComboBox *m_diagramStyleCombo = nullptr;
-    QComboBox *m_scatterGroupCombo = nullptr;
-    QComboBox *m_curveStyleCombo = nullptr;
     QPushButton *m_exitFullscreenBtn = nullptr;
+
 
     // Сплиттеры и ячейки компоновки
     QSplitter *m_mainSplitter = nullptr;

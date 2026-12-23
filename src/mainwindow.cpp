@@ -56,6 +56,8 @@
 #include <QPainterPath>
 #include <QEnterEvent>
 #include "chartsview.h"
+#include <QTextBrowser>
+#include <QDesktopServices>
 
 // --- Реализация плашки номера крыла / хоботка SampleBadgeItem ---
 
@@ -634,10 +636,16 @@ void MainWindow::setupTabs()
             m_tabWidget->setTabVisible(1, false);
         }
 
+
+        bool isChartsFull = (idx == 3 && m_chartsWidget && m_chartsWidget->isFullscreen());
         if (m_toolBar) {
-            bool showBar = (idx != 1 && idx != 2 && idx != 3) && (!m_toggleToolBarAct || m_toggleToolBarAct->isChecked());
-            m_toolBar->setVisible(showBar);
+            m_toolBar->setVisible(idx == 0 && (!m_toggleToolBarAct || m_toggleToolBarAct->isChecked()));
         }
+        if (m_chartsToolBar) {
+            m_chartsToolBar->setVisible(idx == 3 && !isChartsFull);
+        }
+
+
 
         updateZoomActions();
 
@@ -647,7 +655,13 @@ void MainWindow::setupTabs()
         if (idx == 2) {
             QTimer::singleShot(0, this, [this]() { fitResultsTablesToSplitter(); });
         }
+        updateChartsMenuButtons();
         updateBottomConsoleContext();
+        if (idx == 3 && menuBar()) {
+            menuBar()->setStyleSheet(menuBar()->styleSheet());
+            menuBar()->updateGeometry();
+            menuBar()->update();
+        }
     });
 
 
@@ -655,6 +669,11 @@ void MainWindow::setupTabs()
 
     // --- Вкладка 4: Графики ---
     m_chartsWidget = new AnalysisChartsWidget(m_tabWidget);
+    connect(m_chartsWidget, &AnalysisChartsWidget::controlsStateChanged, this, [this]() {
+        updateChartsMenuButtons();
+
+    });
+
     connect(m_chartsWidget, &AnalysisChartsWidget::bottomHintChanged, this,
             [this](const QString &leftTxt, const QString &rightTxt, const QString &secondCenterTxt) {
         m_chartsHintLeft = leftTxt;
@@ -675,6 +694,15 @@ void MainWindow::setupTabs()
 
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_F1) {
+        showHelpDialog();
+        return;
+    }
+    if (m_tabWidget && m_tabWidget->currentIndex() == 3 && m_chartsWidget && m_chartsWidget->isFullscreen()) {
+        m_chartsWidget->exitFullscreen();
+        return;
+    }
+
     if (m_tabWidget && m_tabWidget->currentIndex() == 3 && m_chartsWidget && m_chartsWidget->isFullscreen()) {
         m_chartsWidget->exitFullscreen();
         return;
@@ -1003,6 +1031,9 @@ void MainWindow::applyTheme(AppTheme theme)
         lightPal.setColor(QPalette::BrightText, Qt::red);
         lightPal.setColor(QPalette::Highlight, QColor(0, 120, 215));
         lightPal.setColor(QPalette::HighlightedText, Qt::white);
+        lightPal.setColor(QPalette::Disabled, QPalette::Text, QColor(140, 140, 145));
+        lightPal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(140, 140, 145));
+        lightPal.setColor(QPalette::Disabled, QPalette::WindowText, QColor(140, 140, 145));
         qApp->setPalette(lightPal);
     } else if (theme == AppTheme::Dark) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
@@ -1023,7 +1054,9 @@ void MainWindow::applyTheme(AppTheme theme)
         darkPal.setColor(QPalette::HighlightedText, Qt::white);
         darkPal.setColor(QPalette::Disabled, QPalette::Text, QColor(127, 127, 127));
         darkPal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(127, 127, 127));
+        darkPal.setColor(QPalette::Disabled, QPalette::WindowText, QColor(127, 127, 127));
         qApp->setPalette(darkPal);
+
     }
 
     bool isDark = (theme == AppTheme::Dark);
@@ -1126,6 +1159,21 @@ void MainWindow::applyTheme(AppTheme theme)
                                                 "}"
                                                 ).arg(botBg, botFg, botBorder));
     }
+    const QString menuDisabledFg = isDark ? "#7A7A82" : "#9CA3AF";
+    const QString menuEnabledFg  = isDark ? "#F3F4F6" : "#111827";
+    const QString menuBg         = isDark ? "#2D2D30" : "#F3F4F6";
+    const QString menuHoverBg    = "#0078D7";
+
+    menuBar()->setStyleSheet(QString(
+        "QMenuBar { background-color: %1; color: %2; }"
+        "QMenuBar::item { background: transparent; padding: 4px 8px; color: %2; }"
+        "QMenuBar::item:selected { background: %3; color: #FFFFFF; }"
+        "QMenuBar::item:disabled { color: %4; }"
+        "QMenu { background-color: %1; color: %2; border: 1px solid %4; }"
+        "QMenu::item { padding: 4px 24px 4px 12px; color: %2; }"
+        "QMenu::item:selected { background-color: %3; color: #FFFFFF; }"
+        "QMenu::item:disabled { color: %4; }"
+    ).arg(menuBg, menuEnabledFg, menuHoverBg, menuDisabledFg));
 
     setDropHighlight(false);
 
@@ -1471,11 +1519,18 @@ void MainWindow::setupActions()
     m_toggleToolBarAct->setCheckable(true);
     m_toggleToolBarAct->setChecked(true);
 
+    m_helpAct = new QAction(style()->standardIcon(QStyle::SP_DialogHelpButton), "Руководство пользователя", this);
+    m_helpAct->setShortcut(QKeySequence::HelpContents); // F1
+    connect(m_helpAct, &QAction::triggered, this, &MainWindow::showHelpDialog);
+
     m_aboutAct = new QAction("О программе", this);
     connect(m_aboutAct, &QAction::triggered, this, &MainWindow::showAboutDialog);
 }
+
+
 void MainWindow::setupMenuBar()
 {
+    menuBar()->setNativeMenuBar(false);
     QMenu *fileMenu = menuBar()->addMenu("Файл");
     fileMenu->addAction(m_openAct);
     fileMenu->addSeparator();
@@ -1573,18 +1628,39 @@ void MainWindow::setupMenuBar()
 
 
     QMenu *helpMenu = menuBar()->addMenu("Справка");
+    helpMenu->addAction(m_helpAct);
+    helpMenu->addSeparator();
     helpMenu->addAction(m_aboutAct);
+
+
+    for (QAction *topAct : menuBar()->actions()) {
+        if (QMenu *m = topAct->menu()) {
+            m->setSeparatorsCollapsible(false);
+            for (QAction *a : m->actions()) {
+                a->setVisible(true);
+                if (QMenu *sub = a->menu()) {
+                    sub->setSeparatorsCollapsible(false);
+                    for (QAction *sa : sub->actions()) {
+                        sa->setVisible(true);
+                    }
+                }
+            }
+        }
+    }
 }
+
+
 
 void MainWindow::setupToolBar()
 {
     m_toolBar = addToolBar("Панель инструментов");
     m_toolBar->setMovable(false);
     m_toolBar->setIconSize(QSize(24, 24));
+
     connect(m_toggleToolBarAct, &QAction::toggled, this, [this](bool visible) {
         if (m_toolBar) {
-            bool onResults = (m_tabWidget && m_tabWidget->currentIndex() == 2);
-            m_toolBar->setVisible(visible && !onResults);
+            int idx = m_tabWidget ? m_tabWidget->currentIndex() : 0;
+            m_toolBar->setVisible(idx == 0 && visible);
         }
     });
 
@@ -1650,8 +1726,9 @@ void MainWindow::setupToolBar()
 
     m_toolBar->addAction(m_calcIndicesAct);
 
-
+    setupChartsMenuButtons();
 }
+
 
 void MainWindow::onZoomComboChanged(int index)
 {
@@ -2652,12 +2729,15 @@ void MainWindow::loadImageFromPath(const QString &imagePath)
         setWorkMode(m_workMode);
         m_pendingDpiEstimateMode = 0;
         updateBottomConsoleFileStatus(imagePath, imagePath, true);
+        updateCanvasNavButtons();
+        QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
         if (m_autoDetectDpi && m_imageDpiX <= 0.0 && !m_suppressDpiPrompt && currentSchemeHasProboscis()) {
             promptMissingDpiDialog();
         }
 
     }
 }
+
 
 void MainWindow::saveFile()
 {
@@ -2672,9 +2752,15 @@ void MainWindow::saveFile()
     }
     if (writeAmpToPath(m_currentAmpPath)) {
         setFileDirty(false);
+        if (m_batchMode == BatchMode::Merge) {
+            m_isSavedMergedFile = true;
+            m_currentOpenedFilePath = m_currentAmpPath;
+            updateBottomConsoleContext();
+        }
         setTopConsoleText("Разметка сохранена в файл: " + QFileInfo(m_currentAmpPath).fileName());
     }
 }
+
 
 void MainWindow::saveFileAs()
 {
@@ -2881,6 +2967,7 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
             imageFound = true;
         }
     }
+
     if (!imageFound) {
         int schemeIdx = 4;
         if (root.contains("schemeName")) {
@@ -2899,14 +2986,34 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
         case 5: step = 10; break;
         default: step = 8; break;
         }
-        int totalMarkers = root["markers"].toArray().size();
-        int samplesCount = (step > 0) ? (totalMarkers / step) : 0;
+        QVector<QPointF> ampPoints;
+        const QJsonArray markersArr = root["markers"].toArray();
+        for (const QJsonValue &val : markersArr) {
+            QJsonObject mObj = val.toObject();
+            ampPoints.append(QPointF(mObj["x"].toDouble(), mObj["y"].toDouble()));
+        }
+        int samplesCount = (step > 0) ? (ampPoints.size() / step) : 0;
 
         closeImage();
         m_currentOpenedFilePath = ampPath;
         showPlaceholderImage();
+
+        QSignalBlocker blocker(m_schemeCombo);
+        if (schemeIdx >= 0 && schemeIdx < m_schemeCombo->count()) {
+            m_schemeCombo->setCurrentIndex(schemeIdx);
+        }
+        blocker.unblock();
+        m_prevSchemeIdx = m_schemeCombo->currentIndex();
+
+        m_tpsPoints = ampPoints;
+        m_tpsSchemeIdx = m_prevSchemeIdx;
+        m_lastAnalysis = runMorphometricAnalysis(m_tpsPoints, m_tpsSchemeIdx);
+
         populateReadOnlyGroupList(samplesCount);
+        updateGroupListHighlights();
+        updateZoomActions();
         updateBottomConsoleFileStatus(ampPath, imagePath, false);
+        updateTopConsoleForSample(-1);
         return;
     }
 
@@ -3016,30 +3123,52 @@ void MainWindow::loadAekFromPath(const QString &aekPath)
         int wingPts = lines[4].toInt();
         bool hasProb = (lines[5].toInt() == 1);
         int step = 8;
-        if (wingPts == 3) step = hasProb ? 5 : 3;
-        else if (wingPts == 7) step = hasProb ? 9 : 7;
-        else if (wingPts == 8) step = hasProb ? 10 : 8;
+        int schemeIdx = 4;
+        if (wingPts == 3) {
+            step = hasProb ? 5 : 3;
+            schemeIdx = hasProb ? 1 : 0;
+        } else if (wingPts == 7) {
+            step = hasProb ? 9 : 7;
+            schemeIdx = hasProb ? 3 : 2;
+        } else if (wingPts == 8) {
+            step = hasProb ? 10 : 8;
+            schemeIdx = hasProb ? 5 : 4;
+        }
 
-        int ptsCount = 0;
+        QVector<QPointF> aekPoints;
         for (int i = 8; i < lines.size(); ++i) {
             if (lines[i].isEmpty()) continue;
             const QStringList parts = lines[i].split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
             if (parts.size() >= 2) {
                 bool okX = false, okY = false;
-                parts[0].toDouble(&okX);
-                parts[1].toDouble(&okY);
-                if (okX && okY) ptsCount++;
+                double x = parts[0].toDouble(&okX);
+                double y = parts[1].toDouble(&okY);
+                if (okX && okY) aekPoints.append(QPointF(x, y));
             }
         }
-        int samplesCount = (step > 0) ? (ptsCount / step) : 0;
+        int samplesCount = (step > 0) ? (aekPoints.size() / step) : 0;
 
         closeImage();
         m_currentOpenedFilePath = aekPath;
         showPlaceholderImage();
+
+        QSignalBlocker blocker(m_schemeCombo);
+        m_schemeCombo->setCurrentIndex(schemeIdx);
+        blocker.unblock();
+        m_prevSchemeIdx = schemeIdx;
+
+        m_tpsPoints = aekPoints;
+        m_tpsSchemeIdx = schemeIdx;
+        m_lastAnalysis = runMorphometricAnalysis(m_tpsPoints, schemeIdx);
+
         populateReadOnlyGroupList(samplesCount);
+        updateGroupListHighlights();
+        updateZoomActions();
         updateBottomConsoleFileStatus(aekPath, imagePath, false);
+        updateTopConsoleForSample(-1);
         return;
     }
+
 
     bool okScale = false;
     double scalePercent = lines[1].toDouble(&okScale);
@@ -3205,6 +3334,7 @@ void MainWindow::loadTpsFromPath(const QString &tpsPath)
                 );
 
     m_tpsPoints = tpsPoints;
+    m_tpsSchemeIdx = 4;
     m_lastAnalysis = runMorphometricAnalysis(m_tpsPoints, 4);
     updateGroupListHighlights();
     updateZoomActions();
@@ -3266,6 +3396,7 @@ void MainWindow::closeImage()
     m_currentAmpPath.clear();
     m_currentOpenedFilePath.clear();
     m_tpsPoints.clear();
+    m_tpsSchemeIdx = 4;
 
     m_pendingDpiEstimateMode = 0;
     m_imageDpiX = 0.0;
@@ -3384,23 +3515,156 @@ void MainWindow::updateGroupListHighlights()
 
 void MainWindow::showAboutDialog()
 {
-    QMessageBox::about(
-                this,
-                "О программе",
-                "АМП 1.0.0 — Автоматизированная морфометрия пчёл\n\n"
-                "Программа для расстановки порядковых меток на изображениях крыльев и хоботков, "
-                "работы с файлами .amp, .aek, .tps и расчёта морфометрических индексов.\n\n"
-                "Управление:\n"
-                "• 1 — Ручная разметка (ЛКМ — метка, ПКМ — удалить)\n"
-                "• 2 — Перемещение холста (или Ctrl + ЛКМ)\n"
-                "• 3 — Авторасстановка меток по 2 опорным точкам (P1, P2)\n"
-                "• Shift + ЛКМ — выделение группы меток рамкой\n"
-                "• Esc — снять выделение / вернуться в ручной режим\n"
-                "• Ctrl + Колесо мыши — масштаб относительно курсора\n"
-                "• F5 — начать анализ (рассчитать индексы)"
-                );
-}
+    QDialog dlg(this);
+    dlg.setWindowTitle("О программе — АМП 1.0.0");
+    dlg.setMinimumSize(650, 480);
 
+    auto *rootLay = new QVBoxLayout(&dlg);
+    rootLay->setContentsMargins(16, 16, 16, 14);
+    rootLay->setSpacing(12);
+
+    // --- Шапка: логотип + название, автор и версия ---
+    auto *headerLay = new QHBoxLayout();
+    headerLay->setSpacing(16);
+
+    auto *logoLbl = new QLabel(&dlg);
+    QPixmap logoPm(":/Images/3.png");
+    if (!logoPm.isNull()) {
+        logoLbl->setPixmap(logoPm.scaled(68, 68, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    }
+    logoLbl->setFixedSize(72, 72);
+    logoLbl->setAlignment(Qt::AlignCenter);
+
+    auto *titleLbl = new QLabel(&dlg);
+    titleLbl->setTextFormat(Qt::RichText);
+    titleLbl->setOpenExternalLinks(true);
+    titleLbl->setText(
+        "<div style='font-size: 16pt; font-weight: bold;'>АМП 1.0.0</div>"
+        "<div style='font-size: 10pt; margin-top: 2px;'>Анализатор Морфометрических Показателей пчёл</div>"
+        "<div style='font-size: 9pt; color: #888888; margin-top: 4px;'>"
+        "Автор: <b>Корнеев А.Е.</b> • Лицензия: <b>GNU GPL v3.0</b>"
+        "</div>"
+    );
+
+    headerLay->addWidget(logoLbl, 0, Qt::AlignTop);
+    headerLay->addWidget(titleLbl, 1, Qt::AlignVCenter);
+    rootLay->addLayout(headerLay);
+
+    // --- Вкладки с информацией и лицензиями ---
+    auto *tabs = new QTabWidget(&dlg);
+
+    auto setupBrowser = [](QTextBrowser *br, const QString &html) {
+        br->setOpenExternalLinks(true);
+        br->setFrameShape(QFrame::NoFrame);
+        br->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        br->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        br->document()->setDocumentMargin(10);
+        br->setHtml(html);
+    };
+
+    // Вкладка 1: О программе
+    auto *aboutBrowser = new QTextBrowser(tabs);
+    setupBrowser(aboutBrowser,
+        "<p><b>АМП (Анализатор Морфометрических Показателей пчёл)</b> — кроссплатформенное "
+        "настольное приложение для определения породы и чистопородности медоносных пчёл на основе "
+        "морфометрических промеров крыльев (кубитальный индекс Ci, дискоидальное смещение DsA, "
+        "гантельный индекс Hi) и длины хоботка (Dh).</p>"
+        "<p><b>Основные возможности:</b></p>"
+        "<ul>"
+        "<li>Измерение морфометрических параметров по фотографиям и сканам крыльев и хоботков;</li>"
+        "<li>Работа с файлами разметки <code>.amp</code>, <code>.aek</code>, <code>.tps</code> и пакетная обработка;</li>"
+        "<li>Автоматический расчёт породных индексов, оценка по методике А. Карташева и построение графиков распределения;</li>"
+        "<li>Определение породной принадлежности по настраиваемым эталонам пород.</li>"
+        "</ul>"
+        "<p><b>Исходный код и условия распространения:</b><br>"
+        "Автор: <b>Корнеев А.Е.</b><br>"
+        "Официальный репозиторий проекта: <a href='https://github.com/beekeping/AMP'>https://github.com/beekeping/AMP  </a><br>"
+        "Программа распространяется бесплатно с открытым исходным кодом на условиях лицензии "
+        "<b>GNU General Public License v3.0 (GPLv3)</b>.</p>"
+    );
+    tabs->addTab(aboutBrowser, "О программе");
+
+    // Вкладка 2: Сторонние компоненты и Qt (требования статической сборки)
+    auto *thirdPartyBrowser = new QTextBrowser(tabs);
+    setupBrowser(thirdPartyBrowser, QString(
+        "<h4>1. Qt Framework (версия %1, Open Source Edition)</h4>"
+        "<p>Данное приложение собрано статически с использованием библиотек <b>The Qt Company Ltd</b> "
+        "(модули <code>QtCore</code>, <code>QtGui</code>, <code>QtWidgets</code>, <code>QtCharts</code>).</p>"
+        "<p>В связи с использованием модуля <b>Qt Charts</b>, доступного в версии с открытым исходным кодом "
+        "на условиях <b>GNU General Public License v3.0 (GPLv3)</b>, вся статическая сборка приложения "
+        "распространяется на условиях <b>GNU GPL v3.0</b> (базовые модули Qt также доступны под LGPLv3/GPLv3).<br>"
+        "Официальный сайт и исходные коды Qt: <a href='https://qt.io'>https://qt.io</a></p>"
+        "<h4>2. Встроенные библиотеки и компоненты Qt</h4>"
+        "<p>В состав статически скомпонованных библиотек Qt входят следующие открытые компоненты:</p>"
+        "<ul>"
+        "<li><b>FreeType</b> (FreeType License / GPLv2) — рендеринг шрифтов;</li>"
+        "<li><b>HarfBuzz</b> (MIT License) — компоновка текста;</li>"
+        "<li><b>libpng</b> (libpng License) и <b>zlib</b> (zlib License) — работа с PNG и сжатием данных;</li>"
+        "<li><b>libjpeg-turbo</b> (IJG / BSD-3-Clause) — декодирование изображений JPEG;</li>"
+        "<li><b>PCRE2</b> (BSD-3-Clause) — обработка регулярных выражений;</li>"
+        "<li><b>Double Conversion</b> (BSD-3-Clause) — преобразование чисел с плавающей точкой.</li>"
+        "</ul>"
+        "<p>Полные тексты лицензий сторонних компонентов и исходный код программы доступны в каталоге "
+        "<code>third-party-licenses/</code> репозитория: "
+        "<a href='https://github.com'>https://github.com</a></p>"
+    ).arg(QString::fromLatin1(QT_VERSION_STR)));
+    tabs->addTab(thirdPartyBrowser, "Компоненты и Qt");
+
+    // Вкладка 3: Текст лицензии GNU GPL v3
+    auto *gplBrowser = new QTextBrowser(tabs);
+    setupBrowser(gplBrowser,
+        "<h3>GNU GENERAL PUBLIC LICENSE</h3>"
+        "<p><b>Version 3, 29 June 2007</b></p>"
+        "<p>Copyright (C) 2007 Free Software Foundation, Inc. "
+        "&lt;<a href='https://fsf.org'>https://fsf.org</a>&gt;</p>"
+        "<p>Everyone is permitted to copy and distribute verbatim copies "
+        "of this license document, but changing it is not allowed.</p>"
+        "<p><b>Основные положения лицензии:</b></p>"
+        "<p>Настоящая программа является свободным программным обеспечением: вы можете распространять её "
+        "и/или изменять на условиях Стандартной общественной лицензии GNU (GNU General Public License), "
+        "опубликованной Фондом свободного программного обеспечения (FSF), версии 3 или (по вашему выбору) "
+        "любой более поздней версии.</p>"
+        "<p>Программа распространяется в надежде, что она будет полезной, но <b>БЕЗ КАКИХ-ЛИБО ГАРАНТИЙ</b>; "
+        "даже без подразумеваемой гарантии ТОВАРНОГО ВИДА или ПРИГОДНОСТИ ДЛЯ ОПРЕДЕЛЁННЫХ ЦЕЛЕЙ. "
+        "Подробнее см. файл <code>LICENSE</code> в репозитории проекта "
+        "(<a href='https://github.com'>https://github.com</a>) "
+        "или на официальном сайте <a href='https://gnu.org'>https://gnu.org</a>.</p>"
+    );
+    tabs->addTab(gplBrowser, "Лицензия (GPLv3)");
+
+    rootLay->addWidget(tabs, 1);
+
+    // --- Нижняя панель кнопок: "О библиотеке Qt..." и "Закрыть" ---
+    auto *btnLay = new QHBoxLayout();
+    auto *aboutQtBtn = new QPushButton("О библиотеке Qt...", &dlg);
+    aboutQtBtn->setMinimumWidth(165);
+    aboutQtBtn->setMinimumHeight(30);
+    aboutQtBtn->setCursor(Qt::PointingHandCursor);
+    connect(aboutQtBtn, &QPushButton::clicked, this, [this]() {
+        QMessageBox::aboutQt(this, "О библиотеке Qt");
+    });
+
+    auto *closeBtn = new QPushButton("Закрыть", &dlg);
+    closeBtn->setDefault(true);
+    closeBtn->setMinimumWidth(115);
+    closeBtn->setMinimumHeight(30);
+    closeBtn->setCursor(Qt::PointingHandCursor);
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    btnLay->addWidget(aboutQtBtn);
+    btnLay->addStretch();
+    btnLay->addWidget(closeBtn);
+    rootLay->addLayout(btnLay);
+
+    dlg.resize(660, 500);
+    QTimer::singleShot(0, &dlg, [aboutBrowser, thirdPartyBrowser, gplBrowser]() {
+        aboutBrowser->document()->setTextWidth(aboutBrowser->viewport()->width());
+        thirdPartyBrowser->document()->setTextWidth(thirdPartyBrowser->viewport()->width());
+        gplBrowser->document()->setTextWidth(gplBrowser->viewport()->width());
+    });
+
+    dlg.exec();
+}
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
@@ -5431,7 +5695,7 @@ void MainWindow::calculateMorphometrics()
     }
 
     if (!m_pixmapItem && !m_tpsPoints.isEmpty()) {
-        calculateAndShowIndices(m_tpsPoints, 4, QFileInfo(m_currentOpenedFilePath).fileName());
+        calculateAndShowIndices(m_tpsPoints, m_tpsSchemeIdx, QFileInfo(m_currentOpenedFilePath).fileName());
         return;
     }
 
@@ -6381,9 +6645,12 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
 
         if (m_chartsWidget) {
             m_chartsWidget->updateData(res, m_breedStandards, m_samplePlotColor, isDark);
+            applyTheme(m_currentTheme);
         }
+
         updateResultsBottomConsole();
     }
+
 
 void MainWindow::calculateAndShowIndices(const QVector<QPointF> &points, int schemeIdx,
                                          const QString &sourceTitle, const QVector<int> &sampleNumbers)
@@ -6643,17 +6910,52 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 
 void MainWindow::updateZoomActions()
 {
-    bool onBreedsTab = (m_tabWidget && m_tabWidget->currentIndex() == 1);
-    bool hasImage = !onBreedsTab && (m_pixmapItem != nullptr);
 
-    if (m_openAct) m_openAct->setEnabled(!onBreedsTab);
-    if (m_zoomMenu) m_zoomMenu->setEnabled(hasImage);
-    if (m_radiusMenu) m_radiusMenu->setEnabled(hasImage);
-    if (m_fontMenu) m_fontMenu->setEnabled(hasImage);
-    if (m_cursorMenu) m_cursorMenu->setEnabled(hasImage);
+    if (menuBar()) {
+        for (QAction *topAct : menuBar()->actions()) {
+            if (!topAct) continue;
+            topAct->setVisible(true);
+            if (QMenu *m = topAct->menu()) {
+                m->menuAction()->setVisible(true);
+                for (QAction *subAct : m->actions()) {
+                    if (!subAct) continue;
+                    subAct->setVisible(true);
+                    if (QMenu *subMenu = subAct->menu()) {
+                        subMenu->menuAction()->setVisible(true);
+                        for (QAction *leafAct : subMenu->actions()) {
+                            if (leafAct) leafAct->setVisible(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    int tabIdx = m_tabWidget ? m_tabWidget->currentIndex() : 0;
+    bool onMainTab    = (tabIdx == 0);
+    bool onBreedsTab  = (tabIdx == 1);
+    bool onResultsTab = (tabIdx == 2);
+    bool onChartsTab  = (tabIdx == 3);
 
+    bool hasImage = (m_pixmapItem != nullptr);
+    bool canEditCanvas = onMainTab && hasImage;
+
+    // 1. Меню «Файл»
+    if (m_openAct) m_openAct->setEnabled(onMainTab);
+
+    bool canSave = onMainTab && (hasImage
+            || (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
+            || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()));
+    if (m_saveAct)   m_saveAct->setEnabled(canSave);
+    if (m_saveAsAct) m_saveAsAct->setEnabled(canSave);
+    if (m_exitAct)   m_exitAct->setEnabled(true);
+
+    // 2. Меню «Правка»
+    if (m_undoAct) m_undoAct->setEnabled(canEditCanvas && !m_undoStack.isEmpty());
+    if (m_redoAct) m_redoAct->setEnabled(canEditCanvas && !m_redoStack.isEmpty());
+
+    // 3. Меню «Инструменты»
     double minScale = 0.05;
-    if (hasImage && m_view) {
+    if (canEditCanvas && m_view) {
         QRectF imgRect = m_pixmapItem->boundingRect();
         QSizeF vpSize = m_view->viewport()->size();
         if (!imgRect.isEmpty() && !vpSize.isEmpty()) {
@@ -6662,50 +6964,37 @@ void MainWindow::updateZoomActions()
         }
     }
 
-    // Масштаб
-    if (m_zoomInAct) m_zoomInAct->setEnabled(hasImage && m_scale < 15.0);
-    if (m_zoomOutAct) m_zoomOutAct->setEnabled(hasImage && m_scale > minScale + 1e-4);
-    if (m_resetZoomAct) m_resetZoomAct->setEnabled(hasImage);
-    if (m_zoomCombo) m_zoomCombo->setEnabled(hasImage);
+    if (m_zoomMenu)     m_zoomMenu->setEnabled(canEditCanvas);
+    if (m_zoomInAct)    m_zoomInAct->setEnabled(canEditCanvas && m_scale < 15.0);
+    if (m_zoomOutAct)   m_zoomOutAct->setEnabled(canEditCanvas && m_scale > minScale + 1e-4);
+    if (m_resetZoomAct) m_resetZoomAct->setEnabled(canEditCanvas);
+    if (m_zoomCombo)    m_zoomCombo->setEnabled(canEditCanvas);
 
-    // Инструменты меток, настройки и калибровка DPI
-    if (m_radiusDecAct) m_radiusDecAct->setEnabled(hasImage);
-    if (m_radiusIncAct) m_radiusIncAct->setEnabled(hasImage);
-    if (m_fontDecAct) m_fontDecAct->setEnabled(hasImage);
-    if (m_fontIncAct) m_fontIncAct->setEnabled(hasImage);
-    if (m_badgeSettingsAct) m_badgeSettingsAct->setEnabled(hasImage);
-    if (m_calibrateDpiAct) m_calibrateDpiAct->setEnabled(hasImage);
+    if (m_radiusMenu)   m_radiusMenu->setEnabled(canEditCanvas);
+    if (m_radiusDecAct) m_radiusDecAct->setEnabled(canEditCanvas);
+    if (m_radiusIncAct) m_radiusIncAct->setEnabled(canEditCanvas);
 
-    // Файл и Правка
-    bool canSave = !onBreedsTab && (hasImage
-            || (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty())
-            || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()));
+    if (m_fontMenu)     m_fontMenu->setEnabled(canEditCanvas);
+    if (m_fontDecAct)   m_fontDecAct->setEnabled(canEditCanvas);
+    if (m_fontIncAct)   m_fontIncAct->setEnabled(canEditCanvas);
 
-    if (m_saveAct) m_saveAct->setEnabled(canSave);
-    if (m_saveAsAct) m_saveAsAct->setEnabled(canSave);
-    if (m_undoAct) m_undoAct->setEnabled(hasImage && !m_undoStack.isEmpty());
-    if (m_redoAct) m_redoAct->setEnabled(hasImage && !m_redoStack.isEmpty());
 
-    // Режим и схема разметки
-    if (m_schemeCombo) m_schemeCombo->setEnabled(hasImage);
-    if (m_modeMarkAct) m_modeMarkAct->setEnabled(hasImage);
-    if (m_modePanAct) m_modePanAct->setEnabled(hasImage);
-    if (m_modeAutoAct) m_modeAutoAct->setEnabled(hasImage && m_schemeCombo && m_schemeCombo->currentIndex() > 1);
-    if (m_showTemplateAct) m_showTemplateAct->setEnabled(hasImage);
-    if (m_showBreedsAct) m_showBreedsAct->setEnabled(hasImage);
-    if (m_clearMarkersAct) m_clearMarkersAct->setEnabled(hasImage && (!m_markers.isEmpty() || !m_samples.isEmpty()));
 
-    // Вид (тема остаётся доступной везде)
-    if (m_themeLightAct) m_themeLightAct->setEnabled(!onBreedsTab);
-    if (m_themeDarkAct) m_themeDarkAct->setEnabled(!onBreedsTab);
-    if (m_themeSystemAct) m_themeSystemAct->setEnabled(!onBreedsTab);
-    if (m_disableAutoHoverAct) m_disableAutoHoverAct->setEnabled(hasImage);
-    if (m_toggleGroupListAct) m_toggleGroupListAct->setEnabled(hasImage);
-    if (m_toggleToolBarAct) m_toggleToolBarAct->setEnabled(hasImage);
+    if (m_badgeSettingsAct) m_badgeSettingsAct->setEnabled(canEditCanvas);
+    if (m_calibrateDpiAct)  m_calibrateDpiAct->setEnabled(canEditCanvas);
 
-    // Кнопка «Начать анализ»
+    // 4. Меню «Режим»
+    if (m_schemeCombo) m_schemeCombo->setEnabled(canEditCanvas);
+    if (m_modeMarkAct) m_modeMarkAct->setEnabled(canEditCanvas);
+    if (m_modePanAct)  m_modePanAct->setEnabled(canEditCanvas);
+    if (m_modeAutoAct) m_modeAutoAct->setEnabled(canEditCanvas && m_schemeCombo && m_schemeCombo->currentIndex() > 1);
+
+    if (m_showTemplateAct) m_showTemplateAct->setEnabled(onMainTab);
+    if (m_showBreedsAct)   m_showBreedsAct->setEnabled(!onBreedsTab);
+    if (m_clearMarkersAct) m_clearMarkersAct->setEnabled(canEditCanvas && (!m_markers.isEmpty() || !m_samples.isEmpty()));
+
     int completeSamples = 0;
-    if (!onBreedsTab) {
+    if (onMainTab) {
         if (m_batchMode == BatchMode::Merge) {
             completeSamples = m_lastAnalysis.valid ? m_lastAnalysis.fullGroups : 0;
         } else if (hasImage) {
@@ -6717,11 +7006,46 @@ void MainWindow::updateZoomActions()
                 }
             }
         } else if (!m_tpsPoints.isEmpty()) {
-            completeSamples = m_tpsPoints.size() / 8;
+            int step = 8;
+            switch (m_tpsSchemeIdx) {
+            case 0: step = 3; break;
+            case 1: step = 5; break;
+            case 2: step = 7; break;
+            case 3: step = 9; break;
+            case 4: step = 8; break;
+            case 5: step = 10; break;
+            default: step = 8; break;
+            }
+            completeSamples = m_tpsPoints.size() / step;
         }
     }
-    if (m_calcIndicesAct) m_calcIndicesAct->setEnabled(completeSamples >= 2);
+    if (m_calcIndicesAct) m_calcIndicesAct->setEnabled(onMainTab && completeSamples >= 2);
+
+    // 5. Меню «Вид»
+    if (m_themeLightAct)  m_themeLightAct->setEnabled(true);
+    if (m_themeDarkAct)   m_themeDarkAct->setEnabled(true);
+    if (m_themeSystemAct) m_themeSystemAct->setEnabled(true);
+
+
+    if (m_cursorMenu) {
+        m_cursorMenu->setEnabled(canEditCanvas);
+        for (QCheckBox *chk : m_cursorCheckBoxes) {
+            if (chk) chk->setEnabled(canEditCanvas);
+        }
+    }
+
+    if (m_disableAutoHoverAct) m_disableAutoHoverAct->setEnabled(canEditCanvas);
+    if (m_toggleGroupListAct)  m_toggleGroupListAct->setEnabled(onMainTab && (hasImage || (m_groupList && m_groupList->count() > 0)));
+    if (m_toggleToolBarAct)    m_toggleToolBarAct->setEnabled(onMainTab);
+
+    // 6. Меню «Справка»
+    if (m_aboutAct) m_aboutAct->setEnabled(true);
+    if (m_helpAct)  m_helpAct->setEnabled(true);
+    if (m_aboutAct) m_aboutAct->setEnabled(true);
+    Q_UNUSED(onResultsTab);
+    Q_UNUSED(onChartsTab);
 }
+
 
 
 void MainWindow::setDropHighlight(bool active)
@@ -9628,16 +9952,42 @@ void MainWindow::updateBottomConsoleContext()
         pg.dpiY = m_imageDpiY;
         pg.points.clear();
         for (MarkerItem *m : m_markers) {
-        if (m) pg.points.append(m->pos());
+            if (m) pg.points.append(m->pos());
         }
         pg.sampleCount = m_samples.size();
         pg.scale = m_scale;
         pg.fitToWindow = m_fitToWindow;
         if (m_view) {
-        pg.hScroll = m_view->horizontalScrollBar()->value();
-        pg.vScroll = m_view->verticalScrollBar()->value();
+            pg.hScroll = m_view->horizontalScrollBar()->value();
+            pg.vScroll = m_view->verticalScrollBar()->value();
         }
+
+        auto stepForScheme = [](int idx) -> int {
+            switch (idx) {
+            case 0: return 3;
+            case 1: return 5;
+            case 2: return 7;
+            case 3: return 9;
+            case 4: return 8;
+            case 5: return 10;
+            default: return 8;
+            }
+        };
+
+        int runningSample = 0;
+        for (int i = 0; i < m_separateInnerPages.size(); ++i) {
+            MergedPageData &curPg = m_separateInnerPages[i];
+            curPg.startSampleIndex = runningSample;
+            if (i == m_currentSeparateInnerIdx) {
+                curPg.sampleCount = m_samples.size();
+            } else {
+                int st = stepForScheme(curPg.schemeIndex);
+                curPg.sampleCount = (curPg.points.size() + st - 1) / st;
+            }
+            runningSample += curPg.sampleCount;
         }
+    }
+
         void MainWindow::loadSeparateInnerPage(int pageIdx)
         {
         if (pageIdx < 0 || pageIdx >= m_separateInnerPages.size()) return;
@@ -10400,5 +10750,344 @@ void MainWindow::updateBottomConsoleContext()
             if (m_undoAct) m_undoAct->setEnabled(canAct && !m_undoStack.isEmpty());
             if (m_redoAct) m_redoAct->setEnabled(canAct && !m_redoStack.isEmpty());
         }
+        void MainWindow::setupChartsMenuButtons()
+        {
+            if (m_chartsToolBar) return;
 
+            m_chartsToolBar = addToolBar("Панель графиков");
+            m_chartsToolBar->setMovable(false);
+            m_chartsToolBar->setIconSize(QSize(24, 24));
+            m_chartsToolBar->setVisible(false);
+
+            auto makeToolBarBtn = [&](const QString &iconPath, const QString &tip, bool checkable) -> QToolButton * {
+                auto *btn = new QToolButton(m_chartsToolBar);
+                btn->setCheckable(checkable);
+                btn->setAutoRaise(true);
+                btn->setIcon(QIcon(iconPath));
+                btn->setIconSize(QSize(24, 24));
+                btn->setToolTip(tip);
+                btn->setCursor(Qt::PointingHandCursor);
+                m_chartsToolBar->addWidget(btn);
+                return btn;
+            };
+
+            // 1. Вид диаграммы (не нажата: круговая 65.ico; нажата: столбчатая 66.ico)
+            m_chartDiagramStyleBtn = makeToolBarBtn(":/Images/65.ico", "Столбчатая диаграмма", true);
+            connect(m_chartDiagramStyleBtn, &QToolButton::clicked, this, [this](bool checked) {
+                if (m_chartsWidget) {
+                    if (m_chartsWidget->bottomViewMode() == AnalysisChartsWidget::BottomViewMode::Scatter) {
+                        m_chartsWidget->setBottomViewMode(AnalysisChartsWidget::BottomViewMode::Composition);
+                    } else {
+                        m_chartsWidget->setDiagramStyle(checked
+                                                            ? AnalysisChartsWidget::DiagramStyle::Bar
+                                                            : AnalysisChartsWidget::DiagramStyle::Pie);
+                    }
+                }
+                updateChartsMenuButtons();
+            });
+
+            // 2. Вид линий графика (не нажата: сплайн 68.ico; нажата: ломаная 69.ico)
+            m_chartCurveStyleBtn = makeToolBarBtn(":/Images/68.ico", "Ломаная линия", true);
+            connect(m_chartCurveStyleBtn, &QToolButton::toggled, this, [this](bool checked) {
+                if (m_chartsWidget) {
+                    m_chartsWidget->setCurveStyle(checked
+                                                      ? AnalysisChartsWidget::CurveStyle::Polyline
+                                                      : AnalysisChartsWidget::CurveStyle::MonotoneSpline);
+                }
+                updateChartsMenuButtons();
+            });
+
+            // 3. Обычная кнопка: выводит вниз диаграммы рассеяния и становится неактивной
+            m_chartBottomModeBtn = makeToolBarBtn(":/Images/101.png", "Показать распределение", false);
+            connect(m_chartBottomModeBtn, &QToolButton::clicked, this, [this]() {
+                if (m_chartsWidget) {
+                    m_chartsWidget->setBottomViewMode(AnalysisChartsWidget::BottomViewMode::Scatter);
+                }
+                updateChartsMenuButtons();
+            });
+
+            // 4. Распределения с хоботками (70.ico / 71.ico)
+            m_chartProboscisSplitBtn = makeToolBarBtn(":/Images/70.ico", "Показать распределения с хоботками", true);
+            connect(m_chartProboscisSplitBtn, &QToolButton::toggled, this, [this](bool checked) {
+                if (m_chartsWidget) {
+                    m_chartsWidget->setProboscisSplitView(checked);
+                }
+                updateChartsMenuButtons();
+            });
+        }
+
+        void MainWindow::updateChartsMenuButtons()
+        {
+            bool onChartsTab = (m_tabWidget && m_tabWidget->currentIndex() == 3);
+            bool isChartsFull = (onChartsTab && m_chartsWidget && m_chartsWidget->isFullscreen());
+
+            if (m_toolBar) {
+                int idx = m_tabWidget ? m_tabWidget->currentIndex() : 0;
+                m_toolBar->setVisible(idx == 0 && (!m_toggleToolBarAct || m_toggleToolBarAct->isChecked()));
+            }
+            if (m_chartsToolBar) {
+                m_chartsToolBar->setVisible(onChartsTab && !isChartsFull);
+            }
+
+            if (!onChartsTab || !m_chartsWidget) return;
+
+            bool isScatterBottom = (m_chartsWidget->bottomViewMode() == AnalysisChartsWidget::BottomViewMode::Scatter);
+
+            {
+                QSignalBlocker b(m_chartDiagramStyleBtn);
+                bool isBar = (m_chartsWidget->diagramStyle() == AnalysisChartsWidget::DiagramStyle::Bar);
+                m_chartDiagramStyleBtn->setChecked(!isScatterBottom && isBar);
+                m_chartDiagramStyleBtn->setIcon(QIcon(isBar ? ":/Images/66.ico" : ":/Images/65.ico"));
+                if (isScatterBottom) {
+                    m_chartDiagramStyleBtn->setToolTip(isBar ? "Показать столбчатую диаграмму" : "Показать круговую диаграмму");
+                } else {
+                    m_chartDiagramStyleBtn->setToolTip(isBar ? "Круговая диаграмма" : "Столбчатая диаграмма");
+                }
+                m_chartDiagramStyleBtn->setEnabled(m_chartsWidget->canToggleDiagramStyle());
+            }
+
+            {
+                QSignalBlocker b(m_chartCurveStyleBtn);
+                bool isPoly = (m_chartsWidget->curveStyle() == AnalysisChartsWidget::CurveStyle::Polyline);
+                m_chartCurveStyleBtn->setChecked(isPoly);
+                m_chartCurveStyleBtn->setIcon(QIcon(isPoly ? ":/Images/69.ico" : ":/Images/68.ico"));
+                m_chartCurveStyleBtn->setToolTip(isPoly ? "Монотонный сплайн (PCHIP)" : "Ломаная линия");
+                m_chartCurveStyleBtn->setEnabled(m_chartsWidget->canToggleCurveStyle());
+            }
+
+            {
+                QSignalBlocker b(m_chartBottomModeBtn);
+                m_chartBottomModeBtn->setIcon(QIcon(":/Images/101.png"));
+                m_chartBottomModeBtn->setToolTip("Показать распределение");
+                m_chartBottomModeBtn->setEnabled(m_chartsWidget->canShowScatterBottom());
+            }
+
+            {
+                QSignalBlocker b(m_chartProboscisSplitBtn);
+                bool isSplit = m_chartsWidget->isProboscisSplitView();
+                m_chartProboscisSplitBtn->setChecked(isSplit);
+                m_chartProboscisSplitBtn->setIcon(QIcon(isSplit ? ":/Images/71.ico" : ":/Images/70.ico"));
+                m_chartProboscisSplitBtn->setToolTip(isSplit
+                                                         ? "Убрать распределения с хоботками"
+                                                         : "Показать распределения с хоботками");
+                m_chartProboscisSplitBtn->setEnabled(m_chartsWidget->canToggleProboscisSplit());
+            }
+        }
+        void MainWindow::showHelpDialog()
+        {
+            if (m_helpDialog) {
+                m_helpDialog->show();
+                m_helpDialog->raise();
+                m_helpDialog->activateWindow();
+                return;
+            }
+
+            m_helpDialog = new QDialog(this);
+            m_helpDialog->setWindowTitle("Справка — АМП 1.0.0");
+            m_helpDialog->resize(880, 620);
+            m_helpDialog->setMinimumSize(720, 480);
+
+            auto *rootLay = new QVBoxLayout(m_helpDialog);
+            rootLay->setContentsMargins(12, 12, 12, 12);
+            rootLay->setSpacing(10);
+
+            // Верхняя панель поиска по разделу
+            auto *searchLay = new QHBoxLayout();
+            searchLay->setSpacing(8);
+            auto *searchLbl = new QLabel("Поиск в разделе:", m_helpDialog);
+            auto *searchEdit = new QLineEdit(m_helpDialog);
+            searchEdit->setPlaceholderText("Введите слово или клавишу (например: P1, DPI, Ctrl, Карташев)...");
+            searchEdit->setClearButtonEnabled(true);
+            auto *findNextBtn = new QPushButton("Найти далее", m_helpDialog);
+            findNextBtn->setCursor(Qt::PointingHandCursor);
+
+            searchLay->addWidget(searchLbl);
+            searchLay->addWidget(searchEdit, 1);
+            searchLay->addWidget(findNextBtn);
+            rootLay->addLayout(searchLay);
+
+            // Основная рабочая область: оглавление слева + текст справа
+            auto *splitter = new QSplitter(Qt::Horizontal, m_helpDialog);
+
+            auto *tocList = new QListWidget(splitter);
+            tocList->setMinimumWidth(210);
+            tocList->setMaximumWidth(270);
+            tocList->setSpacing(2);
+            tocList->addItems({
+                "1. Быстрый старт и файлы",
+                "2. Расстановка меток",
+                "3. Масштаб и DPI",
+                "4. Эталоны пород и анализ",
+                "5. Графики и диаграммы",
+                "6. Горячие клавиши и мышь"
+            });
+
+            auto *browser = new QTextBrowser(splitter);
+            browser->setOpenExternalLinks(true);
+            browser->setFrameShape(QFrame::StyledPanel);
+            browser->document()->setDocumentMargin(14);
+
+            splitter->addWidget(tocList);
+            splitter->addWidget(browser);
+            splitter->setSizes({ 230, 630 });
+            rootLay->addWidget(splitter, 1);
+
+            // Содержимое разделов справки
+            const QStringList pagesHtml = {
+                // 0. Быстрый старт и файлы
+                "<h2>1. Быстрый старт и работа с файлами</h2>"
+                "<p><b>АМП</b> предназначен для морфометрического анализа крыльев и хоботков медоносных пчёл "
+                "и определения породной принадлежности семьи.</p>"
+                "<h3>Поддерживаемые форматы</h3>"
+                "<ul>"
+                "<li><b>Изображения:</b> <code>.png</code>, <code>.jpg</code>, <code>.jpeg</code>, <code>.bmp</code>, <code>.tif</code>, <code>.tiff</code>, <code>.webp</code>, <code>.gif</code>;</li>"
+                "<li><b>Файлы разметки АМП:</b> <code>.amp</code> (одиночные и склеенные многостраничные проекты);</li>"
+                "<li><b>Файлы AEK:</b> <code>.aek</code> (импорт разметки и масштаба);</li>"
+                "<li><b>Файлы TPS:</b> <code>.tps</code> (расчёт индексов по координатам без привязки к изображению).</li>"
+                "</ul>"
+                "<h3>Способы открытия и пакетная обработка</h3>"
+                "<ul>"
+                "<li>Нажмите <b>Ctrl+O</b>, кнопку <b>«Открыть...»</b> или перетащите файлы мышью прямо в окно программы.</li>"
+                "<li>При выборе <b>нескольких файлов</b> программа предложит два режима:<br>"
+                "• <b>Склеить файлы</b> — объединяет все образцы в единую выборку со сквозной нумерацией и общим расчётом;<br>"
+                "• <b>Обработать раздельно</b> — последовательная обработка каждого файла с индивидуальным сохранением.</li>"
+                "<li><b>Автосохранение:</b> при несохранённых изменениях программа автоматически создаёт резервную копию (интервал настраивается в <i>Инструменты → Настройки...</i>) и предлагает восстановить её при аварийном завершении.</li>"
+                "</ul>",
+
+                // 1. Расстановка меток
+                "<h2>2. Расстановка меток и схемы разметки</h2>"
+                "<p>Перед началом разметки выберите схему на панели инструментов (от 3 до 8 меток на крыло, с хоботком или без).</p>"
+                "<h3>Режимы работы</h3>"
+                "<ul>"
+                "<li><b>Ручная разметка (клавиша 1):</b> клик <b>ЛКМ</b> устанавливает следующую недостающую метку образца. "
+                "Клик <b>ПКМ</b> по метке удаляет её. Зажатие <b>ЛКМ</b> на существующей метке позволяет перетащить её для точной подстройки.</li>"
+                "<li><b>Перемещение холста (клавиша 2):</b> перетаскивание изображения <b>ЛКМ</b> (также работает в любом режиме при удержании <b>Ctrl + ЛКМ</b>).</li>"
+                "<li><b>Авторасстановка по 2 точкам (клавиша 3):</b> доступна для схем на 7 и 8 меток. "
+                "Кликните левый опорный узел <b>P1</b>, затем правый узел <b>P2</b> — программа автоматически распознает жилки крыла (и кончик хоботка, если выбрана схема с хоботком) и расставит все точки.</li>"
+                "</ul>"
+                "<h3>Умное переключение и выделение</h3>"
+                "<ul>"
+                "<li>При наведении курсора на <b>неполный образец</b> в режиме авторасстановки программа временно переключается в ручной режим, позволяя докликать недостающие метки, а при выходе на пустое место снова возвращает авторасстановку (отключается в <i>Вид → Отключить переключение при выходе за пределы образца</i>).</li>"
+                "<li><b>Выделение рамкой:</b> удерживайте <b>Shift + ЛКМ</b> и обведите группу меток; нажмите <b>Delete</b> или <b>ПКМ</b> для удаления выделенных меток, <b>Esc</b> — для снятия выделения.</li>"
+                "<li><b>Боковая панель образцов:</b> клик по номеру образца центрирует его на экране. Красная подсветка номера означает неполный образец или выход индекса за допустимые границы.</li>"
+                "</ul>",
+
+                // 2. Масштаб и DPI
+                "<h2>3. Масштаб, DPI и калибровка</h2>"
+                "<h3>Масштабирование</h3>"
+                "<ul>"
+                "<li><b>Ctrl + Колесо мыши</b> — плавное приближение и отдаление относительно точки под курсором.</li>"
+                "<li><b>Ctrl + + / Ctrl + −</b> — изменение масштаба на 25%.</li>"
+                "<li><b>Ctrl + 0</b> — вписать изображение целиком в окно просмотра.</li>"
+                "</ul>"
+                "<h3>Разрешение сканера (DPI)</h3>"
+                "<p>Значение DPI необходимо для перевода длины хоботка (<b>Dh</b>) из пикселей в миллиметры. "
+                "Если в метаданных снимка отсутствует DPI, при выборе схемы с хоботком откроется окно выбора способа определения DPI:</p>"
+                "<ol>"
+                "<li><b>Калибровка по эталонному отрезку (рекомендуется):</b> поставьте 2 точки на делениях линейки или шкалы на снимке и введите реальную длину в миллиметрах (также доступно через <i>Инструменты → Определить DPI...</i>).</li>"
+                "<li><b>Автоопределение шага сканера:</b> программа оценит масштаб по первому размеченному крылу (отрезок P1–P2) и подберёт ближайшее стандартное значение (300, 600, 1200, 2400, 4800 dpi).</li>"
+                "<li><b>Оценка по среднему размеру крыла (~2.65 мм):</b> приблизительный расчёт по отрезку P1–P2.</li>"
+                "</ol>",
+
+                // 3. Эталоны пород и анализ
+                "<h2>4. Эталоны пород и морфометрический анализ</h2>"
+                "<h3>Вычисляемые показатели</h3>"
+                "<ul>"
+                "<li><b>Ci (Кубитальный индекс):</b> отношение отрезков жилок <code>P5–P6 / P6–P7</code>.</li>"
+                "<li><b>DsA (Дискоидальное смещение, °):</b> угол отклонения точки <code>P8</code> относительно перпендикуляра к линии <code>P1–P2</code> через проекцию <code>P3</code>.</li>"
+                "<li><b>Hi (Гантельный индекс):</b> отношение отрезков <code>P5–P7 / P3–P4</code> (для схем на 8 меток).</li>"
+                "<li><b>Dh (Длина хоботка, мм):</b> расстояние <code>P9–P10</code> с учётом DPI.</li>"
+                "</ul>"
+                "<h3>Вкладка «Результаты» (клавиша F5)</h3>"
+                "<ul>"
+                "<li><b>Левая таблица:</b> индивидуальные промеры каждого образца, среднее значение, СКО, коэффициент вариации (Cv) и 95% доверительный интервал. Двойной клик <b>ЛКМ</b> разворачивает таблицу на весь экран; клик <b>ПКМ</b> по номеру образца возвращает на главный холст и центрирует выбранное крыло.</li>"
+                "<li><b>Правая таблица и шкала:</b> комплексная балльная оценка семьи по методике <b>А. Карташева</b>.</li>"
+                "</ul>"
+                "<h3>Таблица эталонов пород</h3>"
+                "<p>Открывается через <i>Режим → Показать таблицу эталонов пород</i>. Клик <b>ПКМ</b> по ячейке с порядковым номером породы (или по ячейке <i>«Помесь»</i>) открывает меню для изменения цвета на графиках, добавления новых пород, редактирования диапазонов и сброса на заводские значения.</p>",
+
+                // 4. Графики и диаграммы
+                "<h2>5. Графики и диаграммы</h2>"
+                "<p>На вкладке <b>«Графики»</b> отображаются гистограммы распределения по 40 биометрическим классам (Ф. Руттнера / В. Крубера), диаграммы породного состава и диаграммы рассеяния.</p>"
+                "<h3>Панель управления графиками</h3>"
+                "<ul>"
+                "<li><b>Вид диаграммы:</b> переключение между объёмной круговой (кольцевой) и столбчатой диаграммами.</li>"
+                "<li><b>Вид линий графика:</b> переключение вариационной кривой между монотонным кубическим сплайном (PCHIP) и ломаной линией.</li>"
+                "<li><b>Показать распределение:</b> вывод диаграмм рассеяния в нижнюю панель вместо диаграмм состава (первый клик по кнопке вида диаграммы возвращает диаграммы обратно).</li>"
+                "<li><b>Распределения с хоботками:</b> (для схем с хоботком) выводит сверху диаграммы рассеяния по признакам крыла, а снизу — по длине хоботка (<code>Ci/Dh</code>, <code>DsA/Dh</code>, <code>Hi/Dh</code>).</li>"
+                "</ul>"
+                "<h3>Интерактивные возможности</h3>"
+                "<ul>"
+                "<li><b>Двойной клик ЛКМ по гистограмме или диаграмме рассеяния:</b> разворачивает график на весь экран с эталонными зонами пород, 95% доверительным интервалом и слайдером охвата шкалы. Выход — двойной клик <b>ЛКМ</b> или клавиша <b>Esc</b>.</li>"
+                "<li><b>Двойной клик ЛКМ по круговой диаграмме:</b> включает режим ручной настройки (колесо мыши — размер диаграммы, <b>Ctrl + колесо</b> — длина выносок, <b>Shift + колесо</b> — размер шрифта, <b>стрелки</b> — сдвиг). Повторный двойной клик сохраняет настройки.</li>"
+                "</ul>",
+                // 5. Горячие клавиши и управление мышью
+                "<h2>6. Горячие клавиши и управление мышью</h2>"
+                "<table border='1' cellspacing='0' cellpadding='6' width='100%'>"
+                "<tr><th align='left'>Комбинация / действие</th><th align='left'>Назначение</th></tr>"
+                "<tr><td><b>Ctrl + O</b></td><td>Открыть изображения или файлы разметки (.amp, .aek, .tps)</td></tr>"
+                "<tr><td><b>Ctrl + S</b></td><td>Сохранить текущую разметку в файл .amp</td></tr>"
+                "<tr><td><b>Ctrl + Shift + S</b></td><td>Сохранить разметку как новый файл .amp</td></tr>"
+                "<tr><td><b>Ctrl + Z / Ctrl + Y</b></td><td>Отменить / повторить последнее действие с метками</td></tr>"
+                "<tr><td><b>1</b></td><td>Режим ручной разметки</td></tr>"
+                "<tr><td><b>2</b></td><td>Режим перемещения холста (рука)</td></tr>"
+                "<tr><td><b>3</b></td><td>Режим авторасстановки по 2 опорным точкам (P1, P2)</td></tr>"
+                "<tr><td><b>F5</b></td><td>Выполнить морфометрический анализ и открыть вкладку «Результаты»</td></tr>"
+                "<tr><td><b>F1</b></td><td>Открыть окно справки</td></tr>"
+                "<tr><td><b>ЛКМ по холсту</b></td><td>Поставить метку (в режиме разметки) или опорную точку P1 / P2</td></tr>"
+                "<tr><td><b>ПКМ по метке</b></td><td>Удалить метку (или отменить первую опорную точку P1)</td></tr>"
+                "<tr><td><b>Shift + ЛКМ</b></td><td>Выделить группу меток прямоугольной рамкой</td></tr>"
+                "<tr><td><b>Delete</b></td><td>Удалить все выделенные рамкой метки</td></tr>"
+                "<tr><td><b>Ctrl + Delete</b></td><td>Удалить все метки на открытом файле (с подтверждением)</td></tr>"
+                "<tr><td><b>Esc</b></td><td>Снять выделение меток / вернуться в ручной режим / выйти из полноэкранного графика</td></tr>"
+                "<tr><td><b>Ctrl + ЛКМ</b></td><td>Временное перемещение холста в любом режиме разметки</td></tr>"
+                "<tr><td><b>Ctrl + Колесо мыши</b></td><td>Масштабирование изображения относительно курсора</td></tr>"
+                "<tr><td><b>Ctrl + + / − / 0</b></td><td>Увеличить на 25% / уменьшить на 25% / вписать в окно</td></tr>"
+                "<tr><td><b>← / →</b></td><td>Переключение между файлами / страницами в пакетном режиме</td></tr>"
+                "<tr><td><b>↑ / ↓</b></td><td>Переключение между листами многостраничного файла в раздельном режиме</td></tr>"
+                "</table>"
+            };
+
+            connect(tocList, &QListWidget::currentRowChanged, m_helpDialog, [browser, pagesHtml, searchEdit](int row) {
+                if (row < 0 || row >= pagesHtml.size()) return;
+                browser->setHtml(pagesHtml[row]);
+                browser->document()->setTextWidth(browser->viewport()->width());
+                if (!searchEdit->text().isEmpty()) {
+                    browser->find(searchEdit->text());
+                }
+            });
+
+            auto doSearch = [browser, searchEdit]() {
+                const QString query = searchEdit->text();
+                if (query.isEmpty()) return;
+                if (!browser->find(query)) {
+                    QTextCursor cursor = browser->textCursor();
+                    cursor.movePosition(QTextCursor::Start);
+                    browser->setTextCursor(cursor);
+                    browser->find(query);
+                }
+            };
+
+            connect(findNextBtn, &QPushButton::clicked, m_helpDialog, doSearch);
+            connect(searchEdit, &QLineEdit::returnPressed, m_helpDialog, doSearch);
+
+            auto *btnLay = new QHBoxLayout();
+            btnLay->addStretch();
+            auto *closeBtn = new QPushButton("Закрыть", m_helpDialog);
+            closeBtn->setDefault(true);
+            closeBtn->setMinimumWidth(115);
+            closeBtn->setMinimumHeight(30);
+            closeBtn->setCursor(Qt::PointingHandCursor);
+            connect(closeBtn, &QPushButton::clicked, m_helpDialog, &QDialog::close);
+            btnLay->addWidget(closeBtn);
+            rootLay->addLayout(btnLay);
+
+            tocList->setCurrentRow(0);
+            m_helpDialog->show();
+            QTimer::singleShot(0, m_helpDialog, [browser]() {
+                if (browser && browser->viewport()) {
+                    browser->document()->setTextWidth(browser->viewport()->width());
+                }
+            });
+        }
 

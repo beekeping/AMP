@@ -295,7 +295,8 @@ private slots:
     void openFilesDialog();
     void saveFile();
     void saveFileAs();
-
+    void showAboutDialog();
+    void showHelpDialog();
     void zoomIn();
     void zoomOut();
     void resetZoom();
@@ -304,7 +305,6 @@ private slots:
     void calculateMorphometrics();
     void setWorkMode(WorkMode mode);
     void applyTheme(AppTheme theme);
-    void showAboutDialog();
     void updateGroupList();
     void onSchemeChanged(int newSchemeIdx);
     void openSettingsDialog();
@@ -326,6 +326,9 @@ private:
     void loadTpsFromPath(const QString &tpsPath);
     void closeImage();
     bool writeAmpToPath(const QString &savePath);
+    QAction *m_aboutAct = nullptr;
+    QAction *m_helpAct = nullptr;
+    QDialog *m_helpDialog = nullptr;
 
     enum class BreedsEditMode {
         None = 0,
@@ -368,6 +371,18 @@ private:
     QString m_chartsHintLeft;
     QString m_chartsHintRight;
     QString m_chartsHintSecondCenter;
+
+
+    QToolBar *m_chartsToolBar = nullptr;
+    QToolButton *m_chartDiagramStyleBtn = nullptr;
+    QToolButton *m_chartCurveStyleBtn = nullptr;
+    QToolButton *m_chartBottomModeBtn = nullptr;
+    QToolButton *m_chartProboscisSplitBtn = nullptr;
+    void setupChartsMenuButtons();
+    void updateChartsMenuButtons();
+
+
+
 
 
     void updateZoomActions();
@@ -458,6 +473,8 @@ private:
     void showPlaceholderImage();
     void fitPlaceholderImage();
     QVector<QPointF> m_tpsPoints;
+    int m_tpsSchemeIdx = 4;
+
 
     QMenu *m_zoomMenu = nullptr;
     QMenu *m_radiusMenu = nullptr;
@@ -501,7 +518,6 @@ private:
     QAction *m_themeDarkAct = nullptr;
     QAction *m_themeSystemAct = nullptr;
 
-    QAction *m_aboutAct = nullptr;
     QString m_currentOpenedFilePath;
     QString m_currentImagePath;
     QString m_currentAmpPath;

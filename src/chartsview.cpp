@@ -511,41 +511,6 @@ AnalysisChartsWidget::AnalysisChartsWidget(QWidget *parent)
     rootLay->setContentsMargins(6, 6, 6, 6);
     rootLay->setSpacing(6);
 
-    auto *controlsBar = new QHBoxLayout();
-    controlsBar->setSpacing(10);
-
-    controlsBar->addWidget(new QLabel("Нижняя панель:", this));
-    m_bottomModeCombo = new QComboBox(this);
-    m_bottomModeCombo->addItem("Диаграммы породного состава");
-    m_bottomModeCombo->addItem("Диаграммы рассеяния");
-    controlsBar->addWidget(m_bottomModeCombo);
-
-    m_diagramStyleCombo = new QComboBox(this);
-    m_diagramStyleCombo->addItem("Круговая диаграмма");
-    m_diagramStyleCombo->addItem("Столбчатая диаграмма");
-    controlsBar->addWidget(m_diagramStyleCombo);
-
-    m_scatterGroupCombo = new QComboBox(this);
-    m_scatterGroupCombo->addItem("Признаки крыла (DsA/Ci, DsA/Hi, Hi/Ci)");
-    m_scatterGroupCombo->addItem("С длиной хоботка (Ci/Dh, DsA/Dh, Hi/Dh)");
-    m_scatterGroupCombo->setVisible(false);
-    controlsBar->addWidget(m_scatterGroupCombo);
-
-    controlsBar->addSpacing(12);
-    controlsBar->addWidget(new QLabel("Вариационная кривая:", this));
-    m_curveStyleCombo = new QComboBox(this);
-    m_curveStyleCombo->addItem("Монотонный сплайн (PCHIP)");
-    m_curveStyleCombo->addItem("Ломаная линия");
-    controlsBar->addWidget(m_curveStyleCombo);
-
-    controlsBar->addStretch();
-
-    m_exitFullscreenBtn = new QPushButton("Вернуть сетку графиков (Esc)", this);
-    m_exitFullscreenBtn->setCursor(Qt::PointingHandCursor);
-    m_exitFullscreenBtn->setVisible(false);
-    controlsBar->addWidget(m_exitFullscreenBtn);
-
-    rootLay->addLayout(controlsBar);
 
     m_mainSplitter = new QSplitter(Qt::Vertical, this);
 
@@ -572,29 +537,8 @@ AnalysisChartsWidget::AnalysisChartsWidget(QWidget *parent)
 
     rootLay->addWidget(m_mainSplitter, 1);
 
-    connect(m_bottomModeCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        m_bottomMode = static_cast<BottomViewMode>(idx);
-        updateToolbarControls();
-        rebuildAll();
-    });
-
-    connect(m_diagramStyleCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        m_diagramStyle = static_cast<DiagramStyle>(idx);
-        rebuildAll();
-    });
-
-    connect(m_scatterGroupCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        m_scatterGroup = static_cast<ScatterGroup>(idx);
-        rebuildAll();
-    });
-
-    connect(m_curveStyleCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        m_curveStyle = static_cast<CurveStyle>(idx);
-        rebuildAll();
-    });
-
-    connect(m_exitFullscreenBtn, &QPushButton::clicked, this, &AnalysisChartsWidget::exitFullscreen);
 }
+
 
 void AnalysisChartsWidget::clearLayout(QLayout *lay)
 {
@@ -607,32 +551,78 @@ void AnalysisChartsWidget::clearLayout(QLayout *lay)
     }
 }
 
-void AnalysisChartsWidget::updateToolbarControls()
+bool AnalysisChartsWidget::canToggleDiagramStyle() const
 {
-    bool isFull = (m_fullscreen != FullscreenChart::None);
-    m_exitFullscreenBtn->setVisible(isFull);
-
-    bool isComp = (m_bottomMode == BottomViewMode::Composition);
-    m_bottomModeCombo->setEnabled(!isFull);
-    m_diagramStyleCombo->setVisible(isComp);
-    m_diagramStyleCombo->setEnabled(!isFull && isComp);
-
-    bool hasProb = (m_res.valid && m_res.hasProboscis && m_res.probInMm);
-    m_scatterGroupCombo->setVisible(!isComp);
-    m_scatterGroupCombo->setEnabled(!isFull && !isComp && hasProb);
-    if (!hasProb && m_scatterGroup == ScatterGroup::WithProboscis) {
-        m_scatterGroup = ScatterGroup::WingOnly;
-        QSignalBlocker b(m_scatterGroupCombo);
-        m_scatterGroupCombo->setCurrentIndex(0);
-    }
-
-    bool curveRelevant = !isFull ||
-                         m_fullscreen == FullscreenChart::HistCi ||
-                         m_fullscreen == FullscreenChart::HistDsa ||
-                         m_fullscreen == FullscreenChart::HistHi;
-    m_curveStyleCombo->setEnabled(curveRelevant);
+    return (m_fullscreen == FullscreenChart::None) && !m_proboscisSplitView;
 }
 
+bool AnalysisChartsWidget::canToggleCurveStyle() const
+{
+    if (m_fullscreen != FullscreenChart::None) {
+        return (m_fullscreen == FullscreenChart::HistCi ||
+                m_fullscreen == FullscreenChart::HistDsa ||
+                m_fullscreen == FullscreenChart::HistHi);
+    }
+    return !m_proboscisSplitView;
+}
+
+bool AnalysisChartsWidget::canShowScatterBottom() const
+{
+    return (m_fullscreen == FullscreenChart::None) &&
+           !m_proboscisSplitView &&
+           (m_bottomMode == BottomViewMode::Composition);
+}
+
+
+bool AnalysisChartsWidget::canToggleProboscisSplit() const
+{
+    return (m_fullscreen == FullscreenChart::None) &&
+           m_res.valid && m_res.hasProboscis && m_res.probInMm;
+}
+
+void AnalysisChartsWidget::setDiagramStyle(DiagramStyle style)
+{
+    if (m_diagramStyle == style) return;
+    m_diagramStyle = style;
+    updateToolbarControls();
+    rebuildAll();
+}
+
+void AnalysisChartsWidget::setCurveStyle(CurveStyle style)
+{
+    if (m_curveStyle == style) return;
+    m_curveStyle = style;
+    updateToolbarControls();
+    rebuildAll();
+}
+
+void AnalysisChartsWidget::setBottomViewMode(BottomViewMode mode)
+{
+    if (m_bottomMode == mode) return;
+    m_bottomMode = mode;
+    updateToolbarControls();
+    rebuildAll();
+}
+
+void AnalysisChartsWidget::setProboscisSplitView(bool enabled)
+{
+    bool canSplit = (m_res.valid && m_res.hasProboscis && m_res.probInMm);
+    bool target = enabled && canSplit;
+    if (m_proboscisSplitView == target) return;
+    m_proboscisSplitView = target;
+    updateToolbarControls();
+    rebuildAll();
+}
+
+void AnalysisChartsWidget::updateToolbarControls()
+{
+    bool hasProb = (m_res.valid && m_res.hasProboscis && m_res.probInMm);
+    if (!hasProb && m_proboscisSplitView) {
+        m_proboscisSplitView = false;
+    }
+
+    emit controlsStateChanged();
+}
 void AnalysisChartsWidget::exitFullscreen()
 {
     if (m_fullscreen == FullscreenChart::None) return;
@@ -640,7 +630,6 @@ void AnalysisChartsWidget::exitFullscreen()
     updateToolbarControls();
     rebuildAll();
 }
-
 void AnalysisChartsWidget::updateData(const AnalysisResult &res,
                                       const QVector<BreedStandard> &breeds,
                                       const QColor &hybridColor,
@@ -674,16 +663,16 @@ void AnalysisChartsWidget::setPieSettings(const PieChartSettings &actualCfg, con
 void AnalysisChartsWidget::applyChartThemeStyle(QChart *chart) const
 {
     if (!chart) return;
+    const QPalette savedAppPal = qApp->palette();
+    chart->setTheme(m_isDark ? QChart::ChartThemeDark : QChart::ChartThemeLight);
+    qApp->setPalette(savedAppPal);
 
     if (m_isDark) {
-        chart->setTheme(QChart::ChartThemeDark);
         return;
     }
 
-    chart->setTheme(QChart::ChartThemeLight);
-
-
     // Мягкий приглушённый серо-сланцевый фон карточки и области сетки для светлой темы
+
     chart->setBackgroundBrush(QBrush(QColor("#E6ECF2")));
     chart->setBackgroundPen(QPen(QColor("#94A3B8"), 1.0));
     chart->setPlotAreaBackgroundVisible(true);
@@ -822,6 +811,45 @@ void AnalysisChartsWidget::rebuildAll()
     m_topSplitter->setVisible(true);
     m_bottomSplitter->setVisible(true);
     m_mainSplitter->setSizes({ 480, 520 });
+
+    if (m_proboscisSplitView && m_res.hasProboscis && m_res.probInMm) {
+        if (!m_res.canCalcDsa) {
+            auto *lbl = new QLabel("Диаграммы рассеяния доступны для схем на 7 или 8 меток (где рассчитывается DsA).", this);
+            lbl->setAlignment(Qt::AlignCenter);
+            m_topCell1->addWidget(lbl);
+            m_topSplitter->setSizes({ 1000, 0, 0 });
+            m_bottomSplitter->setSizes({ 0, 0, 0 });
+            return;
+        }
+
+        // Верхняя панель: рассеяние без хоботков (DsA/Ci, DsA/Hi, Hi/Ci)
+        m_topCell1->addWidget(createScatterChart(0, false));
+        int tw2 = 0, tw3 = 0;
+        if (m_res.canCalcHi) {
+            m_topCell2->addWidget(createScatterChart(1, false));
+            m_topCell3->addWidget(createScatterChart(2, false));
+            tw2 = 1;
+            tw3 = 1;
+        }
+        m_topSplitter->setSizes({ 400, tw2 * 400, tw3 * 400 });
+
+        // Нижняя панель: рассеяние с хоботками (Ci/Dh, DsA/Dh, Hi/Dh)
+        m_botCell1->addWidget(createScatterChart(3, false));
+        m_botCell2->addWidget(createScatterChart(4, false));
+        int bw3 = 0;
+        if (m_res.canCalcHi) {
+            m_botCell3->addWidget(createScatterChart(5, false));
+            bw3 = 1;
+        }
+        m_bottomSplitter->setSizes({ 400, 400, bw3 * 400 });
+
+        emit bottomHintChanged(
+            "Диаграммы рассеяния по признакам крыла и длине хоботка",
+            "Двойной клик по любому графику развернёт его на весь экран с эталонными зонами пород"
+            );
+        return;
+    }
+
     m_topCell1->addWidget(createDistributionPreview(0));
     int topW1 = 1, topW2 = 0, topW3 = 0;
     if (m_res.canCalcDsa && !m_res.histDsA.isEmpty()) {
@@ -833,6 +861,7 @@ void AnalysisChartsWidget::rebuildAll()
         topW3 = 1;
     }
     m_topSplitter->setSizes({ topW1 * 400, topW2 * 400, topW3 * 400 });
+
     if (m_bottomMode == BottomViewMode::Composition) {
         if (m_diagramStyle == DiagramStyle::Pie) {
             m_botCell1->addWidget(createCompositionPie(false));
@@ -847,7 +876,6 @@ void AnalysisChartsWidget::rebuildAll()
             "Двойной клик на любом распределении развернет его на весь экран и выведет дополнительную информацию",
             "Двойной клик мышкой на любой диаграмме вызовет режим настройки параметров выбранной диаграммы"
             );
-
     } else {
         if (!m_res.canCalcDsa) {
             auto *lbl = new QLabel("Диаграммы рассеяния доступны для схем на 7 или 8 меток (где рассчитывается DsA).", this);
@@ -856,31 +884,21 @@ void AnalysisChartsWidget::rebuildAll()
             m_bottomSplitter->setSizes({ 1000, 0, 0 });
             return;
         }
-        if (m_scatterGroup == ScatterGroup::WingOnly || !m_res.hasProboscis || !m_res.probInMm) {
-            m_botCell1->addWidget(createScatterChart(0, false));
-            int w2 = 0, w3 = 0;
-            if (m_res.canCalcHi) {
-                m_botCell2->addWidget(createScatterChart(1, false));
-                m_botCell3->addWidget(createScatterChart(2, false));
-                w2 = 1;
-                w3 = 1;
-            }
-            m_bottomSplitter->setSizes({ 400, w2 * 400, w3 * 400 });
-        } else {
-            m_botCell1->addWidget(createScatterChart(3, false));
-            m_botCell2->addWidget(createScatterChart(4, false));
-            int w3 = 0;
-            if (m_res.canCalcHi) {
-                m_botCell3->addWidget(createScatterChart(5, false));
-                w3 = 1;
-            }
-            m_bottomSplitter->setSizes({ 400, 400, w3 * 400 });
+        m_botCell1->addWidget(createScatterChart(0, false));
+        int w2 = 0, w3 = 0;
+        if (m_res.canCalcHi) {
+            m_botCell2->addWidget(createScatterChart(1, false));
+            m_botCell3->addWidget(createScatterChart(2, false));
+            w2 = 1;
+            w3 = 1;
         }
+        m_bottomSplitter->setSizes({ 400, w2 * 400, w3 * 400 });
         emit bottomHintChanged(
             "Предварительный просмотр распределений и диаграмм рассеяния",
             "Двойной клик по любому графику развернёт его на весь экран с эталонными зонами пород"
             );
     }
+
 }
 QWidget *AnalysisChartsWidget::createDistributionPreview(int metricType)
 {
@@ -1321,11 +1339,11 @@ QWidget *AnalysisChartsWidget::createCompositionPie(bool probabilistic)
         if (nextMode) {
             emit bottomHintChanged(
                 "Ручная настройка диаграммы",
-                "Двойной клик по диаграмме - завершение настроек\n"
-                "1. Колесо мышки - размер диаграммы. 2. Ctrl+колесо мышки - длина выносок. 3. Shift+колесо - размер шрифта. 4. Стрелки - сдвиг диаграммы.",
-                ""
+                "Двойной клик по диаграмме - завершение настроек",
+                "1. Колесо мышки - размер диаграммы. 2. Ctrl+колесо мышки - длина выносок. 3. Shift+колесо - размер шрифта. 4. Стрелки - сдвиг диаграммы."
                 );
         } else {
+
             emit bottomHintChanged(
                 "Предварительный просмотр распределений и диаграмм",
                 "Двойной клик на любом распределении развернет его на весь экран и выведет дополнительную информацию",
@@ -1987,7 +2005,10 @@ InteractiveBarView::InteractiveBarView(const QString &title,
     outerLay->setSpacing(6);
 
     auto *chart = new QChart();
+    const QPalette savedAppPal = qApp->palette();
     chart->setTheme(isDark ? QChart::ChartThemeDark : QChart::ChartThemeLight);
+    qApp->setPalette(savedAppPal);
+
 
 
     chart->setTitle(title);
