@@ -118,14 +118,39 @@ private:
     QColor m_textColor = QColor("#111111");
     QGraphicsSimpleTextItem *m_textItem = nullptr;
 };
+struct SampleImageAdjustments {
+    bool hasCustom = false;
+    double angleDeg = 0.0;
+    bool flipH = false;
+    bool flipV = false;
+    int brightness = 0;   // -100 .. +100
+    int contrast = 0;     // -100 .. +100
+    int saturation = 0;   // -100 .. +100
+
+    bool isDefault() const {
+        return qAbs(angleDeg) < 1e-4 && !flipH && !flipV &&
+               brightness == 0 && contrast == 0 && saturation == 0;
+    }
+    bool operator==(const SampleImageAdjustments &o) const {
+        return qAbs(angleDeg - o.angleDeg) < 1e-4 &&
+               flipH == o.flipH && flipV == o.flipV &&
+               brightness == o.brightness && contrast == o.contrast && saturation == o.saturation;
+    }
+};
 
 struct SampleGroup {
     QVector<MarkerItem *> wingMarkers; // Слоты крыла (размер 3, 7 или 8; nullptr = удалённая метка)
     QVector<MarkerItem *> probMarkers; // Слоты хоботка (размер 0 или 2; nullptr = удалённая метка)
     QPointF lastWingBadgePos;          // Сохранённая позиция номера крыла при удалении его точек
     bool hasLastWingPos = false;
+    bool hasManualGaps = false;        // true, если с крыла/хоботка удалялись отдельные метки
     QPolygonF wingContour;             // Контур области крыла в координатах сцены
     QPolygonF probContour;             // Контур области хоботка в координатах сцены
+
+    QVector<QPointF> predictedWingPts; // Кэш рассчитанных по жилкам координат крыла
+    QVector<QPointF> predictedProbPts; // Кэш рассчитанных координат концов хоботка (P9, P10)
+    bool predictionTried = false;      // true, если авторасчёт узлов уже выполнялся для текущих P1–P2
+    SampleImageAdjustments imgAdj;     // Индивидуальные настройки изображения для образца
 
     int activeWingCount() const {
         int c = 0;
@@ -297,6 +322,7 @@ private slots:
     void saveFileAs();
     void showAboutDialog();
     void showHelpDialog();
+    void updateTemplateDialog();
     void zoomIn();
     void zoomOut();
     void resetZoom();
@@ -357,6 +383,7 @@ private:
     bool validateBreedCell(int row, int col, const QString &rawText, double &outVal, QString &outError) const;
     void finishInsertNewBreed(int row);
     void onBreedsCellChanged(int row, int col);
+    void computePendingPredictions();
 
 
     AnalysisResult runMorphometricAnalysis(const QVector<QPointF> &points, int schemeIdx,
@@ -381,6 +408,23 @@ private:
     void setupChartsMenuButtons();
     void updateChartsMenuButtons();
 
+    // === Блок настройки изображения (модульный, для быстрого отключения) ===
+    QAction *m_imageAdjustAct = nullptr;
+    QAction *m_useSampleImageAdjAct = nullptr;
+    QDialog *m_imageAdjustDialog = nullptr;
+    QImage m_originalImage;
+    SampleImageAdjustments m_currentImgAdj;
+    int m_activeSampleForImgAdj = -1;
+    bool m_updatingImgAdjUi = false;
+
+    void openImageAdjustDialog();
+    void applyImageAdjustments(const SampleImageAdjustments &adj, bool recordToActiveSample = true);
+    void resetImageAdjustments(bool resetSceneTransform = true);
+    void syncImageAdjustDialogControls();
+    void onSampleSelectedForImageAdj(int localSampleIdx);
+    QTransform buildImageAdjustTransform() const;
+    QPointF mapSceneToImage(const QPointF &scenePos) const;
+    QPointF mapImageToScene(const QPointF &imgPos) const;
 
 
 
@@ -405,6 +449,10 @@ private:
 
     bool isSampleIncomplete(int sampleIdx) const;
     bool isPointInsideCompletedPart(const QPointF &scenePos, int *outSampleIdx = nullptr) const;
+    bool isPointForbiddenOutsideMarkerZone(const QPointF &scenePos) const;
+    bool isPointNearMissingLandmark(const QPointF &scenePos) const;
+    QPolygonF predictWingZonePolygon(int sampleIdx, double padLeft, double padRight, double padTop, double padBottom) const;
+
     void updateHoverContext(const QPointF &scenePos);
 
 
@@ -421,6 +469,7 @@ private:
     void setBottomConsoleSections(const QString &left, const QString &center, const QString &right);
     void updateBottomConsoleFileStatus(const QString &openedFilePath, const QString &linkedImagePath, bool imageLoaded);
     void estimateDpiFromFirstWing(bool snapToScannerGrid);
+    QCursor buildZoneTargetCursor(bool inverted) const;
     void applyCursorStyle(int cursorIdx);
     void populateReadOnlyGroupList(int count);
     void centerOnClamped(const QPointF &scenePos);
@@ -431,10 +480,17 @@ private:
     bool confirmSaveIfDirty();//проверка изменений перед закрытием
 
     bool m_keepZoomPointAtEdges = true; // true = удерживать точку под курсором при уменьшении (с полями), false = без пустых полей
+    bool m_highlightMarkerZone = false; // true = менять курсор на прицел со стрелками над узлом неполного крыла (>= 2 меток)
     bool m_hasFirstAnchor = false;
+
     bool m_autoModeSuppressed = false;
     bool m_cursorOverCompleteSample = false;
+
+    bool m_cursorForbiddenZone = false;
+
     int m_hoveredIncompleteSample = -1;
+
+    bool m_cursorInMarkerZone = false;
 
     int m_hoveredBreedRow = -1;
     void updateBreedsHoverHighlight(int hoverRow, int hoverCol);
@@ -484,6 +540,7 @@ private:
     QVector<QCheckBox *> m_cursorCheckBoxes;
 
     QImage m_cachedGrayImage;
+    double m_sheetBgGray = 245.0;
     QToolBar *m_toolBar = nullptr;
     QLabel *m_topConsoleLabel = nullptr;
     QLabel *m_bottomConsoleLabel = nullptr;

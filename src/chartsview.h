@@ -313,8 +313,6 @@ private:
     bool m_proboscisSplitView = false;
     FullscreenChart m_fullscreen = FullscreenChart::None;
 
-    QPushButton *m_exitFullscreenBtn = nullptr;
-
 
     // Сплиттеры и ячейки компоновки
     QSplitter *m_mainSplitter = nullptr;

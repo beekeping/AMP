@@ -41,7 +41,6 @@
         <file>Images/32.png</file>
         <file>Images/33.cur</file>
         <file>Images/4.cur</file>
-        <file>Images/4.jpg</file>
         <file>Images/43.ico</file>
         <file>Images/48.ico</file>
         <file>Images/49.ico</file>
@@ -71,8 +70,12 @@
         <file>Images/102.png</file>
         <file>Images/103.png</file>
         <file>Images/104.png</file>
-        <file>Images/1.png</file>
-        <file>Images/2.png</file>
         <file>Images/3.ico</file>
+        <file>Images/8888.png</file>
+        <file>Images/7777.png</file>
+        <file>Images/3333.png</file>
+        <file>Images/888.png</file>
+        <file>Images/777.png</file>
+        <file>Images/333.png</file>
     </qresource>
 </RCC>
