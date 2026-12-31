@@ -11,13 +11,11 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QDialog>
-#include <QTableWidget>
 #include <QHeaderView>
 #include <QStyledItemDelegate>
 #include <QPainter>
 #include <QPushButton>
 #include <QClipboard>
-#include <QDoubleSpinBox>
 #include <QMimeData>
 #include <QUrl>
 #include <QFileInfo>
@@ -57,7 +55,15 @@
 #include <QEnterEvent>
 #include "chartsview.h"
 #include <QTextBrowser>
-#include <QDesktopServices>
+#include <QSlider>
+#include <QDateTime>
+#include <QScreen>
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+#include <QVersionNumber>
+#include <QProcess>
+
 
 // --- Реализация плашки номера крыла / хоботка SampleBadgeItem ---
 
@@ -266,7 +272,8 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     setWindowTitle("АМП 1.0.0");
-    resize(1200, 800);
+    setMinimumSize(1100, 600);
+    resize(1250, 800);
     setAcceptDrops(true);
 
     setupActions();
@@ -285,14 +292,6 @@ MainWindow::MainWindow(QWidget *parent)
     m_bottomConsoleLabel->setMinimumHeight(24);
     m_bottomConsoleLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
 
-    // Оборачиваем centralWidget и нижнюю консоль в общий вертикальный layout
-    /* QWidget *centralWrapper = new QWidget(this);
-     auto *wrapperLayout = new QVBoxLayout(centralWrapper);
-     wrapperLayout->setContentsMargins(0, 0, 0, 0);
-     wrapperLayout->setSpacing(m_bottomConsoleLabel->fontMetrics().lineSpacing());
-     wrapperLayout->addWidget(m_tabWidget, 1);
-     wrapperLayout->addWidget(m_bottomConsoleLabel, 0);
-     setCentralWidget(centralWrapper);*/
     QWidget *centralWrapper = new QWidget(this);
     auto *wrapperLayout = new QVBoxLayout(centralWrapper);
     wrapperLayout->setContentsMargins(0, 0, 0, 0);
@@ -308,8 +307,12 @@ MainWindow::MainWindow(QWidget *parent)
     updateAutosaveTimer();
 
     QTimer::singleShot(100, this, &MainWindow::checkAndRestoreCrashSession);
+    cleanupOldExecutable();
+    QTimer::singleShot(3000, this, [this]() { checkForUpdates(true); });
+
 
 }
+
 
 void MainWindow::setupTabs()
 {
@@ -366,7 +369,9 @@ void MainWindow::setupTabs()
 
     connect(m_groupList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
         if (!item) return;
+        m_isFileLoadSummaryActive = false;
         int globalIdx = m_groupList->row(item);
+
 
         if (m_batchMode == BatchMode::Merge) {
             int targetPage = findMergedPageForGlobalSample(globalIdx);
@@ -379,23 +384,9 @@ void MainWindow::setupTabs()
             }
             int localIdx = globalIdx - m_mergedPages[targetPage].startSampleIndex;
             if (localIdx < 0 || localIdx >= m_samples.size()) return;
-            const SampleGroup &grp = m_samples[localIdx];
-            int p6Slot = (grp.wingMarkers.size() == 3) ? 1 : (grp.wingMarkers.size() == 7) ? 4 : 5;
-            QPointF focusPt;
-            bool hasPt = false;
-            if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
-                focusPt = grp.wingMarkers[p6Slot]->pos();
-                hasPt = true;
-            } else {
-                for (MarkerItem *m : grp.wingMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
-                if (!hasPt) for (MarkerItem *m : grp.probMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
-            }
-            if (hasPt) {
-                onSampleSelectedForImageAdj(localIdx);
-                m_fitToWindow = false;
-                centerOnClamped(focusPt);
-                updateTopConsoleForSample(localIdx);
-            }
+            onSampleSelectedForImageAdj(localIdx);
+            focusOnSample(localIdx);
+            updateTopConsoleForSample(localIdx);
             return;
         }
 
@@ -403,37 +394,13 @@ void MainWindow::setupTabs()
         int s = globalIdx;
         if (s < 0 || s >= m_samples.size()) return;
 
-
-        const SampleGroup &grp = m_samples[s];
-        int p6Slot = (grp.wingMarkers.size() == 3) ? 1
-                   : (grp.wingMarkers.size() == 7) ? 4 : 5;
-
-        QPointF focusPt;
-        bool hasPt = false;
-        if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
-            focusPt = grp.wingMarkers[p6Slot]->pos();
-            hasPt = true;
-        } else {
-            for (MarkerItem *m : grp.wingMarkers) {
-                if (m) { focusPt = m->pos(); hasPt = true; break; }
-            }
-            if (!hasPt) {
-                for (MarkerItem *m : grp.probMarkers) {
-                    if (m) { focusPt = m->pos(); hasPt = true; break; }
-                }
-            }
-        }
-
-        if (hasPt) {
-            onSampleSelectedForImageAdj(s);
-            m_fitToWindow = false;
-            centerOnClamped(focusPt);
-            updateTopConsoleForSample(s);
-        }
+        onSampleSelectedForImageAdj(s);
+        focusOnSample(s);
+        updateTopConsoleForSample(s);
+    });
 
 
-    }
-    );
+
 
     workHLayout->addWidget(m_groupList, 0);
     workHLayout->addWidget(m_view, 1);
@@ -508,6 +475,14 @@ void MainWindow::setupTabs()
             }
         }
     });
+    connect(m_breedsTable, &QTableWidget::currentCellChanged, this, [this](int row, int col, int, int) {
+        if (m_breedsEditMode == BreedsEditMode::EditRow && row == m_breedsActiveRow && col >= 1 && col <= 10) {
+            if (auto *it = m_breedsTable->item(row, col)) {
+                m_breedsCellBackupText = it->text();
+            }
+        }
+    });
+
     connect(m_breedsTable, &QTableWidget::cellChanged, this, &MainWindow::onBreedsCellChanged);
     breedsLayout->addWidget(m_breedsTable, 1);
 
@@ -535,13 +510,16 @@ void MainWindow::setupTabs()
     m_leftResWidget = new QWidget(m_resultsSplitter);
     auto *leftResLayout = new QVBoxLayout(m_leftResWidget);
     leftResLayout->setContentsMargins(0, 0, 4, 0);
-    auto *titleLeft = new QLabel("Результаты морфометрии", m_leftResWidget);
-    titleLeft->setAlignment(Qt::AlignCenter);
-    titleLeft->setWordWrap(true);
-    titleLeft->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    QFont titleFont = titleLeft->font();
+    m_resultsTitleLabel = new QLabel("Результаты морфометрии", m_leftResWidget);
+    m_resultsTitleLabel->setTextFormat(Qt::RichText);
+    m_resultsTitleLabel->setAlignment(Qt::AlignCenter);
+    m_resultsTitleLabel->setWordWrap(true);
+    m_resultsTitleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    QFont titleFont = m_resultsTitleLabel->font();
     titleFont.setPointSize(13);
-    titleLeft->setFont(titleFont);
+    m_resultsTitleLabel->setFont(titleFont);
+
+
 
 
 
@@ -553,8 +531,9 @@ void MainWindow::setupTabs()
     m_resultsTable->viewport()->setMouseTracking(true);
     m_resultsTable->viewport()->installEventFilter(this);
 
-    leftResLayout->addWidget(titleLeft);
+    leftResLayout->addWidget(m_resultsTitleLabel);
     leftResLayout->addWidget(m_resultsTable);
+
 
     m_rightResWidget = new QWidget(m_resultsSplitter);
     auto *rightResLayout = new QVBoxLayout(m_rightResWidget);
@@ -691,8 +670,13 @@ void MainWindow::setupTabs()
     });
     m_tabWidget->addTab(m_chartsWidget, "Графики");
 
-
+    // При запуске до открытия файла видна только вкладка «Главное окно»
+    m_tabWidget->setTabVisible(1, false);
+    m_tabWidget->setTabVisible(2, false);
+    m_tabWidget->setTabVisible(3, false);
 }
+
+
 
 void MainWindow::keyPressEvent(QKeyEvent *event)
 {
@@ -764,16 +748,16 @@ void MainWindow::loadSettings()
     const QString defaultDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
 
     // Вид и положение меток
-    m_markerRadius = settings.value("Markers/Radius", 10).toInt();
-    m_markerFontSize = settings.value("Markers/FontSize", 14).toInt();
-    m_markerOffsetX = settings.value("Markers/OffsetX", 12).toInt();
-    m_markerOffsetY = settings.value("Markers/OffsetY", -20).toInt();
-    m_markerShape = settings.value("Markers/Shape", 0).toInt();
-    m_markerPenWidth = settings.value("Markers/PenWidth", 2.0).toDouble();
-    m_markerNormalColor = QColor(settings.value("Markers/NormalColor", "#ff0000").toString());
-    m_markerSelectedColor = QColor(settings.value("Markers/SelectedColor", "#0078d7").toString());
-    m_markerNormalTextColor = QColor(settings.value("Markers/NormalTextColor", "#ff0000").toString());
-    m_markerSelectedTextColor = QColor(settings.value("Markers/SelectedTextColor", "#0078d7").toString());
+    m_markerRadius = settings.value("Markers/Radius", 2).toInt();
+    m_markerFontSize = settings.value("Markers/FontSize", 11).toInt();
+    m_markerOffsetX = settings.value("Markers/OffsetX", 8).toInt();
+    m_markerOffsetY = settings.value("Markers/OffsetY", 7).toInt();
+    m_markerShape = settings.value("Markers/Shape", 1).toInt();
+    m_markerPenWidth = settings.value("Markers/PenWidth", 1.5).toDouble();
+    m_markerNormalColor = QColor(settings.value("Markers/NormalColor", "#192191").toString());
+    m_markerSelectedColor = QColor(settings.value("Markers/SelectedColor", "#20f919").toString());
+    m_markerNormalTextColor = QColor(settings.value("Markers/NormalTextColor", "#192191").toString());
+    m_markerSelectedTextColor = QColor(settings.value("Markers/SelectedTextColor", "#192191").toString());
 
     int schemeIndex = settings.value("Markers/SchemeIndex", 4).toInt();
     if (schemeIndex >= 0 && schemeIndex < m_schemeCombo->count()) {
@@ -781,7 +765,7 @@ void MainWindow::loadSettings()
         m_prevSchemeIdx = m_schemeCombo->currentIndex();
     }
 
-    int themeVal = settings.value("View/Theme", static_cast<int>(AppTheme::Dark)).toInt();
+    int themeVal = settings.value("View/Theme", static_cast<int>(AppTheme::System)).toInt();
     AppTheme savedTheme = static_cast<AppTheme>(themeVal);
     if (savedTheme == AppTheme::Light) {
         m_themeLightAct->setChecked(true);
@@ -801,9 +785,9 @@ void MainWindow::loadSettings()
     // Нумерация крыльев
     m_wingBadgeShape = settings.value("Badges/WingShape", 0).toInt();
     m_wingBadgeRadius = settings.value("Badges/WingRadius", 16).toInt();
-    m_wingBadgeFontSize = settings.value("Badges/WingFontSize", 12).toInt();
+    m_wingBadgeFontSize = settings.value("Badges/WingFontSize", 16).toInt();
     m_wingBadgeOpacity = settings.value("Badges/WingOpacity", 100).toInt();
-    m_wingBadgeFillColor = QColor(settings.value("Badges/WingFillColor", "#FFD54F").toString());
+    m_wingBadgeFillColor = QColor(settings.value("Badges/WingFillColor", "#ff7800").toString());
     m_wingBadgeBorderColor = QColor(settings.value("Badges/WingBorderColor", "#222222").toString());
     m_wingBadgeTextColor = QColor(settings.value("Badges/WingTextColor", "#111111").toString());
     m_wingBadgeOffsetX = settings.value("Badges/WingOffsetX", 0).toInt();
@@ -814,7 +798,7 @@ void MainWindow::loadSettings()
     m_probBadgeRadius = settings.value("Badges/ProbRadius", 16).toInt();
     m_probBadgeFontSize = settings.value("Badges/ProbFontSize", 12).toInt();
     m_probBadgeOpacity = settings.value("Badges/ProbOpacity", 100).toInt();
-    m_probBadgeFillColor = QColor(settings.value("Badges/ProbFillColor", "#FFD54F").toString());
+    m_probBadgeFillColor = QColor(settings.value("Badges/ProbFillColor", "#ffd54f").toString());
     m_probBadgeBorderColor = QColor(settings.value("Badges/ProbBorderColor", "#222222").toString());
     m_probBadgeTextColor = QColor(settings.value("Badges/ProbTextColor", "#111111").toString());
     m_probPosPercent = settings.value("Badges/ProbPosPercent", 75).toInt();
@@ -826,18 +810,39 @@ void MainWindow::loadSettings()
     m_manualDpiX = settings.value("Scanner/ManualDpiX", 600.0).toDouble();
     m_manualDpiY = settings.value("Scanner/ManualDpiY", 600.0).toDouble();
     m_keepZoomPointAtEdges = settings.value("View/KeepZoomPointAtEdges", true).toBool();
-    m_highlightMarkerZone  = settings.value("View/HighlightMarkerZone", false).toBool();
-    m_autosaveIntervalSec = settings.value("Autosave/IntervalSec", 60).toInt();
+    m_highlightMarkerZone  = settings.value("View/HighlightMarkerZone", true).toBool();
+    m_loadViewBehavior     = qBound(0, settings.value("View/LoadViewBehavior", 0).toInt(), 2);
+    m_autosaveIntervalSec = settings.value("Autosave/IntervalSec", 10).toInt();
+
     m_autosaveDisabled    = settings.value("Autosave/Disabled", false).toBool();
 
+    const QByteArray winGeometry = settings.value("Window/Geometry").toByteArray();
+    if (!winGeometry.isEmpty()) {
+        restoreGeometry(winGeometry);
+    } else if (QScreen *scr = QGuiApplication::primaryScreen()) {
+        const QRect avail = scr->availableGeometry();
+        move(avail.center() - rect().center());
+    }
+
     applyEffectiveDpi();
+
+
     // Геометрия таблиц и сплиттера на вкладке «Результаты»
-    m_persistedSplitterState = settings.value("ResultsLayout/SplitterState").toByteArray();
+    m_persistedLeftColWidths[5] = { 85, 115, 115, 115, 238 };
+    m_persistedLeftColWidths[6] = { 85, 115, 112, 115, 105, 136 };
+    m_persistedRightColWidths   = { 359, 129, 62 };
+    m_persistedRightRowHeights  = { 38, 36, 47, 42, 38, 38, 38, 30, 30, 30, 32 };
+
+    const QByteArray defaultSplitterState(
+        "\x00\x00\x00\xff\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x02\xa2\x00\x00\x02\x2c\x01\xff\xff\xff\xff\x01\x00\x00\x00\x01\x00",
+        31
+    );
+    m_persistedSplitterState = settings.value("ResultsLayout/SplitterState", defaultSplitterState).toByteArray();
     if (m_resultsSplitter) {
         if (!m_persistedSplitterState.isEmpty()) {
             m_resultsSplitter->restoreState(m_persistedSplitterState);
         } else {
-            m_resultsSplitter->setSizes({ 600, 600 });
+            m_resultsSplitter->setSizes({ 674, 556 });
         }
     }
 
@@ -872,21 +877,22 @@ void MainWindow::loadSettings()
     rebuildBreedsTable();
     if (m_chartsWidget) {
         PieChartSettings actCfg;
-        actCfg.pieSize         = settings.value("Charts/ActualPieSize", 0.54).toDouble();
-        actCfg.legLengthFactor = settings.value("Charts/ActualPieLeg", 0.16).toDouble();
-        actCfg.fontPixelSize   = settings.value("Charts/ActualPieFont", 11).toInt();
-        actCfg.posX            = settings.value("Charts/ActualPiePosX", 0.50).toDouble();
-        actCfg.posY            = settings.value("Charts/ActualPiePosY", 0.50).toDouble();
+        actCfg.pieSize         = settings.value("Charts/ActualPieSize", 0.66).toDouble();
+        actCfg.legLengthFactor = settings.value("Charts/ActualPieLeg", 0.37).toDouble();
+        actCfg.fontPixelSize   = settings.value("Charts/ActualPieFont", 12).toInt();
+        actCfg.posX            = settings.value("Charts/ActualPiePosX", 0.48).toDouble();
+        actCfg.posY            = settings.value("Charts/ActualPiePosY", 0.48).toDouble();
 
         PieChartSettings probCfg;
         probCfg.pieSize         = settings.value("Charts/ProbPieSize", 0.54).toDouble();
-        probCfg.legLengthFactor = settings.value("Charts/ProbPieLeg", 0.16).toDouble();
+        probCfg.legLengthFactor = settings.value("Charts/ProbPieLeg", 0.43).toDouble();
         probCfg.fontPixelSize   = settings.value("Charts/ProbPieFont", 11).toInt();
         probCfg.posX            = settings.value("Charts/ProbPiePosX", 0.50).toDouble();
         probCfg.posY            = settings.value("Charts/ProbPiePosY", 0.50).toDouble();
 
         m_chartsWidget->setPieSettings(actCfg, probCfg);
     }
+
 
 }
 
@@ -962,6 +968,8 @@ void MainWindow::saveSettings()
     settings.setValue("Scanner/ManualDpiY", m_manualDpiY);
     settings.setValue("View/KeepZoomPointAtEdges", m_keepZoomPointAtEdges);
     settings.setValue("View/HighlightMarkerZone", m_highlightMarkerZone);
+    settings.setValue("View/LoadViewBehavior", m_loadViewBehavior);
+
 
     // Геометрия таблиц и сплиттера на вкладке «Результаты»
     if (!m_persistedSplitterState.isEmpty()) {
@@ -988,8 +996,10 @@ void MainWindow::saveSettings()
     settings.setValue("ResultsLayout/RightRowHeights", rightRowsStr);
     settings.setValue("Autosave/IntervalSec", m_autosaveIntervalSec);
     settings.setValue("Autosave/Disabled", m_autosaveDisabled);
+    settings.setValue("Window/Geometry", saveGeometry());
 
     saveBreedsToSettings();
+
     if (m_chartsWidget) {
         PieChartSettings actCfg = m_chartsWidget->actualPieSettings();
         settings.setValue("Charts/ActualPieSize", actCfg.pieSize);
@@ -1293,10 +1303,11 @@ void MainWindow::applyCursorStyle(int cursorIdx)
         return;
     }
 
-    if (m_cursorOverCompleteSample || m_cursorOutsideImage || m_cursorForbiddenZone) {
+    if (m_cursorOverMarker || m_cursorOverCompleteSample || m_cursorOutsideImage || m_cursorForbiddenZone) {
         m_view->viewport()->setCursor(Qt::ArrowCursor);
         return;
     }
+
 
     // Специальный прицел со стрелками при нахождении в зоне установки метки (удалите этот блок для отката)
     if (m_cursorInMarkerZone && m_cursorStyle != 4) {
@@ -1520,6 +1531,11 @@ void MainWindow::setupActions()
         setWorkMode(WorkMode::AutoTwoPts);
     });
 
+    m_autoScanSheetAct = new QAction("Автопоиск крыльев и хоботков на листе", this);
+    connect(m_autoScanSheetAct, &QAction::triggered, this, &MainWindow::debugTestRadialAnchorsF6);
+
+
+
     // Вид -> Тема
     auto *themeGroup = new QActionGroup(this);
     themeGroup->setExclusive(true);
@@ -1574,6 +1590,13 @@ void MainWindow::setupActions()
 
     m_aboutAct = new QAction("О программе", this);
     connect(m_aboutAct, &QAction::triggered, this, &MainWindow::showAboutDialog);
+
+
+    m_checkUpdatesAct = new QAction("Проверить обновления...", this);
+    connect(m_checkUpdatesAct, &QAction::triggered, this, [this]() { checkForUpdates(false); });
+
+
+
 }
 
 
@@ -1616,6 +1639,7 @@ void MainWindow::setupMenuBar()
     modeMenu->addAction(m_modeMarkAct);
     modeMenu->addAction(m_modePanAct);
     modeMenu->addAction(m_modeAutoAct);
+    modeMenu->addAction(m_autoScanSheetAct);
     modeMenu->addSeparator();
     modeMenu->addAction(m_showTemplateAct);
     modeMenu->addAction(m_showBreedsAct);
@@ -1684,7 +1708,9 @@ void MainWindow::setupMenuBar()
     QMenu *helpMenu = menuBar()->addMenu("Справка");
     helpMenu->addAction(m_helpAct);
     helpMenu->addSeparator();
+    helpMenu->addAction(m_checkUpdatesAct);
     helpMenu->addAction(m_aboutAct);
+
 
 
     for (QAction *topAct : menuBar()->actions()) {
@@ -1769,18 +1795,170 @@ void MainWindow::setupToolBar()
     connect(m_schemeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSchemeChanged);
     m_toolBar->addWidget(m_schemeCombo);
 
+    // Отступ между выбором схемы меток и выбором режима трассировки
+    auto *schemeTraceSpacer = new QWidget(this);
+    schemeTraceSpacer->setFixedWidth(18);
+    m_toolBar->addWidget(schemeTraceSpacer);
+
+
+    // Выбор режима трассировки (Ручная / По двум точкам / Автоматическая)
+    m_traceModeCombo = new QComboBox(this);
+    m_traceModeCombo->setToolTip("Выбор режима трассировки меток");
+    m_traceModeCombo->addItem("Ручная", 0);
+    m_traceModeCombo->addItem("По двум точкам", 1);
+    m_traceModeCombo->addItem("Автоматическая", 2);
+    m_traceModeCombo->setCurrentIndex(0);
+    m_toolBar->addWidget(m_traceModeCombo);
+
+    // Переключатель порога достоверности автоматической расстановки (видим при выборе «Автоматическая трассировка»)
+    m_autoConfidenceCombo = new QComboBox(this);
+    m_autoConfidenceCombo->setToolTip("Минимальный порог достоверности автоматической расстановки меток");
+    m_autoConfidenceCombo->addItem("Высокая (≥ 90%)", 0.90);
+    m_autoConfidenceCombo->addItem("Средняя (≥ 50%)", 0.50);
+    m_autoConfidenceCombo->addItem("Низкая (все подряд)", 0.00);
+    m_autoConfidenceCombo->setCurrentIndex(0);
+    m_autoConfidenceAct = m_toolBar->addWidget(m_autoConfidenceCombo);
+    m_autoConfidenceAct->setVisible(false);
+
+
+
+    m_toolBar->addSeparator();
     m_toolBar->addAction(m_showTemplateAct);
     m_toolBar->addAction(m_showBreedsAct);
     m_toolBar->addAction(m_clearMarkersAct);
 
-    // Замените блок spacer в setupToolBar() на фиксированный пробел:
     auto *spacer = new QWidget(this);
     spacer->setFixedWidth(24);
     m_toolBar->addWidget(spacer);
     m_toolBar->addAction(m_imageAdjustAct);
     m_toolBar->addAction(m_calcIndicesAct);
 
+    // Растягивающийся отступ в правый край панели инструментов
+    auto *rightPushSpacer = new QWidget(this);
+    rightPushSpacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_toolBar->addWidget(rightPushSpacer);
+
+    // Программная цветная векторная иконка для автотрассировки (крупное созвездие узлов)
+    auto buildAutoTraceIcon = []() -> QIcon {
+        QIcon icon;
+        const int sizes[2] = { 24, 48 };
+        for (int sz : sizes) {
+            QPixmap pm(sz, sz);
+            pm.fill(Qt::transparent);
+
+            QPainter p(&pm);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.scale(sz / 48.0, sz / 48.0); // Базовая сетка 48x48 во всю ширину кнопки
+
+            // Координаты 8 узлов созвездия, растянутые на всю область кнопки
+            const QPointF pts[8] = {
+                QPointF(6.5,  14.0), // P1 (опорный левый)
+                QPointF(42.0, 14.0), // P2 (опорный правый)
+                QPointF(24.0, 18.0), // P3
+                QPointF(14.5, 19.5), // P4
+                QPointF(21.0, 29.0), // P5
+                QPointF(29.5, 31.0), // P6
+                QPointF(37.5, 28.0), // P7
+                QPointF(22.5, 41.5)  // P8 (нижний)
+            };
+
+            // 1. Соединительные линии созвездия (ярко-голубые с тёмной подложкой для читаемости на любой теме)
+            const int edges[9][2] = {
+                {0, 3}, {3, 2}, {2, 1},
+                {3, 4}, {2, 5},
+                {4, 5}, {5, 6}, {6, 1},
+                {4, 7}
+            };
+
+            p.setPen(QPen(QColor(15, 23, 42, 180), 3.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            for (const auto &e : edges) {
+                p.drawLine(pts[e[0]], pts[e[1]]);
+            }
+
+            p.setPen(QPen(QColor("#38BDF8"), 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            for (const auto &e : edges) {
+                p.drawLine(pts[e[0]], pts[e[1]]);
+            }
+
+            // 2. Крупные контрастные точки-метки
+            for (int i = 0; i < 8; ++i) {
+                bool isAnchor = (i == 0 || i == 1 || i == 7);
+                double r = isAnchor ? 4.4 : 3.8;
+                QColor fillCol = isAnchor ? QColor("#F59E0B") : QColor("#EF4444"); // Янтарные опорные и красные узлы
+
+                p.setPen(QPen(QColor("#111827"), 1.6));
+                p.setBrush(Qt::white);
+                p.drawEllipse(pts[i], r + 0.8, r + 0.8);
+
+                p.setPen(Qt::NoPen);
+                p.setBrush(fillCol);
+                p.drawEllipse(pts[i], r - 0.5, r - 0.5);
+            }
+
+            // 3. Крупная 4-лучевая звезда автопоиска в правом нижнем углу
+            QPainterPath star;
+            QPointF sc(39.0, 39.0);
+            for (int i = 0; i < 8; ++i) {
+                double rad = (i % 2 == 0) ? 7.2 : 2.3;
+                double ang = qDegreesToRadians(i * 45.0 - 90.0);
+                QPointF v(sc.x() + rad * std::cos(ang), sc.y() + rad * std::sin(ang));
+                if (i == 0) star.moveTo(v);
+                else star.lineTo(v);
+            }
+            star.closeSubpath();
+            p.setPen(QPen(QColor("#111827"), 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(QColor("#22C55E"));
+            p.drawPath(star);
+
+            icon.addPixmap(pm);
+        }
+        return icon;
+    };
+
+
+    m_startAutoTraceAct = new QAction(buildAutoTraceIcon(), "Начать трассировку", this);
+    m_startAutoTraceAct->setToolTip("Выполнить автоматическую расстановку меток на изображении");
+    m_startAutoTraceAct->setVisible(false);
+    connect(m_startAutoTraceAct, &QAction::triggered, this, &MainWindow::debugTestRadialAnchorsF6);
+    m_toolBar->addAction(m_startAutoTraceAct);
+
+
+
+    connect(m_traceModeCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (m_autoConfidenceAct) {
+            m_autoConfidenceAct->setVisible(idx == 2);
+            m_autoConfidenceAct->setEnabled(idx == 2 && m_pixmapItem != nullptr);
+        }
+        if (m_autoConfidenceCombo) {
+            m_autoConfidenceCombo->setEnabled(idx == 2 && m_pixmapItem != nullptr);
+        }
+
+        if (m_startAutoTraceAct) {
+            m_startAutoTraceAct->setVisible(idx == 2);
+            m_startAutoTraceAct->setEnabled(idx == 2 && m_pixmapItem != nullptr);
+        }
+
+        if (idx == 0) {
+            m_autoModeSuppressed = false;
+            if (m_modeMarkAct) m_modeMarkAct->setChecked(true);
+            setWorkMode(WorkMode::Mark);
+        } else if (idx == 1) {
+            if (m_modeAutoAct) m_modeAutoAct->setChecked(true);
+            setWorkMode(WorkMode::AutoTwoPts);
+        } else if (idx == 2) {
+            m_autoModeSuppressed = false;
+            if (m_modeMarkAct) m_modeMarkAct->setChecked(true);
+            setWorkMode(WorkMode::Mark);
+            if (m_pixmapItem) {
+                setTopConsoleText("Режим: Автоматическая трассировка — нажмите кнопку «Начать трассировку» справа на панели");
+            }
+        }
+        updateZoomActions();
+    });
+
     setupChartsMenuButtons();
+
+
 }
 
 
@@ -1795,8 +1973,9 @@ void MainWindow::onZoomComboChanged(int index)
     bool ok = false;
     double pct = text.trimmed().remove('%').toDouble(&ok);
     if (ok && pct > 0.0 && pct <= 1500.0) {
-        QRectF imgRect = m_pixmapItem->boundingRect();
+        QRectF imgRect = m_pixmapItem->sceneBoundingRect();
         QSizeF vpSize = m_view->viewport()->size();
+
         double minScale = 0.05;
         if (!imgRect.isEmpty() && !vpSize.isEmpty()) {
             double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
@@ -2252,13 +2431,14 @@ void MainWindow::updateSampleBadges()
 
         if (wingComplete || keepWingBadgeWithProb) {
             QPointF baseWingPos;
-            if (wingComplete) {
+            if (wingComplete && grp.wingMarkers[0] && grp.wingMarkers[1] && grp.wingMarkers[2]) {
                 if (wingPts == 3) {
                     // В 3-точечной схеме (P5, P6, P7) восстанавливаем положение центра крыла
                     // по опорному треугольнику P5–P6–P7 (совпадает с серединой P2–P7 в 8-точечной схеме)
                     QPointF p5 = grp.wingMarkers[0]->pos();
                     QPointF p6 = grp.wingMarkers[1]->pos();
                     QPointF p7 = grp.wingMarkers[2]->pos();
+
                     QPointF v57 = p7 - p5;
                     double len57 = std::hypot(v57.x(), v57.y());
                     if (len57 > 1e-6) {
@@ -2402,6 +2582,30 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
         updateTemplateDialog();
         return;
     }
+    int incompleteSamplesCount = 0;
+    for (int s = 0; s < m_samples.size(); ++s) {
+        if (isSampleIncomplete(s)) {
+            incompleteSamplesCount++;
+        }
+    }
+    if (incompleteSamplesCount > 0) {
+        auto ans = QMessageBox::question(
+            this,
+            "Смена схемы меток",
+            QString("На изображении есть неполные образцы (%1 шт.), которые будут удалены при конвертации схемы.\n\n"
+                    "Продолжить смену схемы?")
+            .arg(incompleteSamplesCount),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No
+        );
+        if (ans != QMessageBox::Yes) {
+            QSignalBlocker blocker(m_schemeCombo);
+            m_schemeCombo->setCurrentIndex(oldSchemeIdx);
+            m_prevSchemeIdx = oldSchemeIdx;
+            updateTemplateDialog();
+            return;
+        }
+    }
 
     UndoSnapshot beforeSchemeSnap;
     beforeSchemeSnap.schemeIndex = oldSchemeIdx;
@@ -2428,9 +2632,11 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
         }
         beforeSchemeSnap.samples.append(st);
     }
+/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    const double uRef[8] = { 0.0000, 1.0000, 0.4155, 0.2350, 0.4165, 0.5580, 0.6450, 0.4650 };
+    const double vRef[8] = { 0.0000, 0.0000, 0.0680, 0.0820, 0.2580, 0.3260, 0.3120, 0.5420 };
 
-    const double uRef[8] = { 0.0000, 1.0000, 0.4155, 0.3400, 0.4165, 0.5615, 0.6475, 0.4850 };
-    const double vRef[8] = { 0.0000, 0.0000, 0.0725, 0.0850, 0.2585, 0.3285, 0.3125, 0.5450 };
+
 
     QVector<QPointF> allOldPoints;
     allOldPoints.reserve(m_markers.size());
@@ -2440,10 +2646,11 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
 
     int fullGroups = allOldPoints.size() / oldStep;
     QVector<QPointF> rebuiltPoints;
+    QVector<bool> hasRebuiltProb(fullGroups, false);
     rebuiltPoints.reserve(fullGroups * newStep);
 
+    for (int g = 0; g < fullGroups; ++g) {
 
-    for (int g = 0; g < fullGroups; ++g) {//////////////////////////
         int base = g * oldStep;
         QPointF slot[10];
         bool hasSlot[10] = { false };
@@ -2523,29 +2730,21 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
             QPointF rawVec12 = estP2 - estP1;
             double rawLen12 = std::hypot(rawVec12.x(), rawVec12.y());
             QPointF ey = (rawLen12 > 1e-6) ? QPointF(-rawVec12.y() / rawLen12, rawVec12.x() / rawLen12) : QPointF(0.0, 1.0);
-            QPointF probStart = estP1 + ey * (rawLen12 * 1.15);
-            QPointF probEnd   = estP2 + ey * (rawLen12 * 1.15);
+            QPointF probStart, probEnd;
+            bool probDetected = false;
             if (m_pixmapItem && rawLen12 >= 15.0) {
-                double angleDeg = qRadiansToDegrees(std::atan2(rawVec12.y(), rawVec12.x()));
-                double padLeft = rawLen12 * 0.90;
-                double padRight = rawLen12 * 0.45;
-                double padTop = rawLen12 * 0.25;
-                double padBottom = rawLen12 * 1.85;
-                int w = qRound(padLeft + rawLen12 + padRight);
-                int h = qRound(padTop + padBottom);
-                QTransform localToScene;
-                localToScene.translate(estP1.x(), estP1.y());
-                localToScene.rotate(angleDeg);
-                localToScene.translate(-padLeft, -padTop);
-                bool inv = false;
-                QTransform sceneToLocal = localToScene.inverted(&inv);
-                int foundPx = 0;
-                if (inv) {
-                    findProboscisTips(localToScene, sceneToLocal, w, h, padTop, rawLen12, probStart, probEnd, foundPx);
+                QVector<QPointF> estWing8(8);
+                QPointF ex = rawVec12 / rawLen12;
+                for (int k = 0; k < 8; ++k) {
+                    estWing8[k] = estP1 + ex * (rawLen12 * uRef[k]) + ey * (rawLen12 * vRef[k]);
                 }
+                int foundPx = 0;
+                probDetected = detectSingleProboscisForWing(estWing8, probStart, probEnd, foundPx);
             }
-            slot[8] = probStart; hasSlot[8] = true;
-            slot[9] = probEnd;   hasSlot[9] = true;
+            if (probDetected) {
+                slot[8] = probStart; hasSlot[8] = true;
+                slot[9] = probEnd;   hasSlot[9] = true;
+            }
         }
         if (newWing == 3) {
             rebuiltPoints << slot[4] << slot[5] << slot[6];
@@ -2557,10 +2756,12 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
                 rebuiltPoints << slot[k];
             }
         }
-        if (newProb) {
+        if (newProb && hasSlot[8] && hasSlot[9]) {
             rebuiltPoints << slot[8] << slot[9];
+            hasRebuiltProb[g] = true;
         }
     }
+
 
     while (m_markers.size() > rebuiltPoints.size()) {
         MarkerItem *last = m_markers.takeLast();
@@ -2580,19 +2781,20 @@ void MainWindow::onSchemeChanged(int newSchemeIdx)
     }
 
     m_samples.clear();
+    int cursor = 0;
     for (int g = 0; g < fullGroups; ++g) {
         SampleGroup grp;
         ensureSampleSlots(grp);
-        int base = g * newStep;
         for (int k = 0; k < newWing; ++k) {
-            grp.wingMarkers[k] = m_markers[base + k];
+            grp.wingMarkers[k] = m_markers[cursor++];
         }
-        if (newProb) {
-            grp.probMarkers[0] = m_markers[base + newWing + 0];
-            grp.probMarkers[1] = m_markers[base + newWing + 1];
+        if (newProb && hasRebuiltProb[g]) {
+            grp.probMarkers[0] = m_markers[cursor++];
+            grp.probMarkers[1] = m_markers[cursor++];
         }
         m_samples.append(grp);
     }
+
 
     rebuildMarkerNumbers();
     pushUndoSnapshot(beforeSchemeSnap);
@@ -2687,6 +2889,24 @@ void MainWindow::setWorkMode(WorkMode mode)
             setTopConsoleText("Режим: Ручная разметка (ЛКМ — новая метка, ПКМ — удалить, Ctrl+ЛКМ — холст)");
         }
     }
+    if (m_traceModeCombo) {
+        QSignalBlocker b(m_traceModeCombo);
+        if (mode == WorkMode::AutoTwoPts) {
+            m_traceModeCombo->setCurrentIndex(1);
+        } else if (mode == WorkMode::Mark && m_traceModeCombo->currentIndex() == 1) {
+            m_traceModeCombo->setCurrentIndex(0);
+        }
+        bool isAutoMode = (m_traceModeCombo->currentIndex() == 2);
+        if (m_autoConfidenceAct) {
+            m_autoConfidenceAct->setVisible(isAutoMode);
+        }
+
+        if (m_startAutoTraceAct) {
+            m_startAutoTraceAct->setVisible(isAutoMode);
+        }
+
+    }
+
 }
 bool MainWindow::isPointInsideCompletedPart(const QPointF &scenePos, int *outSampleIdx) const
 {
@@ -2831,8 +3051,12 @@ void MainWindow::loadImageFromPath(const QString &imagePath)
             promptMissingDpiDialog();
         }
 
+
     }
+
 }
+
+
 
 
 void MainWindow::saveFile()
@@ -2960,8 +3184,19 @@ bool MainWindow::writeAmpToPath(const QString &savePath)
             pObj["fitToWindow"] = pg.fitToWindow;
             pObj["hScroll"] = pg.hScroll;
             pObj["vScroll"] = pg.vScroll;
+            if (!pg.imgAdj.isDefault()) {
+                QJsonObject adjObj;
+                adjObj["angleDeg"]   = pg.imgAdj.angleDeg;
+                adjObj["flipH"]      = pg.imgAdj.flipH;
+                adjObj["flipV"]      = pg.imgAdj.flipV;
+                adjObj["brightness"] = pg.imgAdj.brightness;
+                adjObj["contrast"]   = pg.imgAdj.contrast;
+                adjObj["saturation"] = pg.imgAdj.saturation;
+                pObj["imageAdjustments"] = adjObj;
+            }
 
             QJsonArray mArr;
+
             for (int i = 0; i < pg.points.size(); ++i) {
                 QJsonObject mObj;
                 mObj["number"] = i + 1;
@@ -2993,8 +3228,6 @@ bool MainWindow::writeAmpToPath(const QString &savePath)
     root["schemeName"] = m_schemeCombo->currentText();
     QJsonObject viewObj;
     viewObj["scale"] = m_scale;
-    viewObj["panOffsetX"] = m_panOffset.x();
-    viewObj["panOffsetY"] = m_panOffset.y();
     viewObj["fitToWindow"] = m_fitToWindow;
     viewObj["hScroll"] = m_view->horizontalScrollBar()->value();
     viewObj["vScroll"] = m_view->verticalScrollBar()->value();
@@ -3056,8 +3289,7 @@ bool MainWindow::writeAmpToPath(const QString &savePath)
 void MainWindow::loadAmpFromPath(const QString &ampPath)
 {
     if (ampPath.isEmpty()) return;
-    m_lastSaveDir = QFileInfo(ampPath).absolutePath();
-    saveSettings();
+
     QFile file(ampPath);
     if (!file.open(QIODevice::ReadOnly)) {
         QMessageBox::warning(this, "Ошибка открытия", "Не удалось прочитать файл:\n" + ampPath);
@@ -3135,8 +3367,19 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
         updateGroupListHighlights();
         updateZoomActions();
         updateBottomConsoleFileStatus(ampPath, imagePath, false);
-        updateTopConsoleForSample(-1);
+        if (m_loadViewBehavior == 0 && samplesCount > 0) {
+            m_isFileLoadSummaryActive = true;
+            if (m_groupList) {
+                m_groupList->clearSelection();
+                m_groupList->setCurrentRow(-1);
+            }
+            showLoadedFileSummaryInTopConsole();
+        } else {
+            m_isFileLoadSummaryActive = false;
+            updateTopConsoleForSample(-1);
+        }
         return;
+
     }
 
 
@@ -3177,13 +3420,38 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
 
     clearMarkers();
     QJsonArray markersArray = root["markers"].toArray();
-    for (const QJsonValue &val : markersArray) {
-        QJsonObject mObj = val.toObject();
+    int wingReq = expectedWingCount();
+    bool hasProb = currentSchemeHasProboscis();
+    int step = wingReq + (hasProb ? 2 : 0);
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+
+    for (int i = 0; i < markersArray.size(); ++i) {
+        QJsonObject mObj = markersArray[i].toObject();
         QPointF pos(mObj["x"].toDouble(), mObj["y"].toDouble());
-        addMarkerAt(pos);
+
+        int sampleIdx = i / step;
+        int slotInSample = i % step;
+        while (m_samples.size() <= sampleIdx) {
+            SampleGroup newGrp;
+            ensureSampleSlots(newGrp);
+            m_samples.append(newGrp);
+        }
+
+        auto *marker = new MarkerItem(i + 1, m_markerRadius, m_markerFontSize, offset);
+        marker->setPos(pos);
+        m_scene->addItem(marker);
+
+        if (slotInSample < wingReq) {
+            m_samples[sampleIdx].wingMarkers[slotInSample] = marker;
+        } else if (hasProb && (slotInSample - wingReq) < 2) {
+            m_samples[sampleIdx].probMarkers[slotInSample - wingReq] = marker;
+        }
     }
+
+    rebuildMarkerNumbers();
     clearUndoHistory();
     updateGroupList();
+
 
     if (root.contains("sampleAdjustments") && root["sampleAdjustments"].isArray()) {
         const QJsonArray adjArr = root["sampleAdjustments"].toArray();
@@ -3202,33 +3470,35 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
                 m_samples[sIdx].imgAdj = a;
             }
         }
-        if (!m_samples.isEmpty() && m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
-            onSampleSelectedForImageAdj(m_samples.size() - 1);
-        }
     }
 
-
+    bool hasCustomView = false;
+    double savedScale = 1.0;
+    int savedH = 0, savedV = 0;
     if (root.contains("view") && root["view"].isObject()) {
         QJsonObject viewObj = root["view"].toObject();
-        m_fitToWindow = viewObj["fitToWindow"].toBool(false);
-        if (m_fitToWindow) {
-            resetZoom();
-        } else {
-            m_scale = viewObj["scale"].toDouble(1.0);
-            m_panOffset = QPointF(viewObj["panOffsetX"].toDouble(0.0),
-                                  viewObj["panOffsetY"].toDouble(0.0));
-            applyTransform();
-            m_view->horizontalScrollBar()->setValue(viewObj["hScroll"].toInt(0));
-            m_view->verticalScrollBar()->setValue(viewObj["vScroll"].toInt(0));
-            QPointF curCenter = m_view->mapToScene(m_view->viewport()->rect().center());
-            centerOnClamped(curCenter);
-            updateZoomActions();
-
+        bool fitWin = viewObj["fitToWindow"].toBool(true);
+        if (!fitWin) {
+            hasCustomView = true;
+            savedScale = viewObj["scale"].toDouble(1.0);
+            savedH = viewObj["hScroll"].toInt(0);
+            savedV = viewObj["vScroll"].toInt(0);
         }
     }
+
+    if (!m_samples.isEmpty() && m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
+        int adjIdx = (m_loadViewBehavior == 1) ? 0 : (m_samples.size() - 1);
+        onSampleSelectedForImageAdj(adjIdx);
+    }
+
+    applyLoadedFileView(hasCustomView, savedScale, savedH, savedV, 0);
+
     updateBottomConsoleFileStatus(ampPath, imagePath, true);
-    updateTopConsoleForSample(-1);
+    if (!m_isFileLoadSummaryActive) {
+        updateTopConsoleForSample(-1);
+    }
     if (m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+
         promptMissingDpiDialog();
     }
     setFileDirty(false);
@@ -3310,16 +3580,27 @@ void MainWindow::loadAekFromPath(const QString &aekPath)
         updateGroupListHighlights();
         updateZoomActions();
         updateBottomConsoleFileStatus(aekPath, imagePath, false);
-        updateTopConsoleForSample(-1);
+        if (m_loadViewBehavior == 0 && samplesCount > 0) {
+            m_isFileLoadSummaryActive = true;
+            if (m_groupList) {
+                m_groupList->clearSelection();
+                m_groupList->setCurrentRow(-1);
+            }
+            showLoadedFileSummaryInTopConsole();
+        } else {
+            m_isFileLoadSummaryActive = false;
+            updateTopConsoleForSample(-1);
+        }
         return;
+
     }
 
 
     bool okScale = false;
     double scalePercent = lines[1].toDouble(&okScale);
-    if (!okScale || scalePercent <= 0.0) {
-        scalePercent = 100.0;
-    }
+    bool hasCustomScale = (okScale && scalePercent > 0.0);
+
+
     int wingPts = lines[4].toInt();
     bool hasProb = (lines[5].toInt() == 1);
     int schemeIdx = 4;
@@ -3358,48 +3639,42 @@ void MainWindow::loadAekFromPath(const QString &aekPath)
     m_prevSchemeIdx = schemeIdx;
 
     clearMarkers();
-    for (const QPointF &pt : aekPoints) {
-        addMarkerAt(pt);
+    int wingReq = expectedWingCount();
+    int step = wingReq + (hasProb ? 2 : 0);
+    QPointF offset(m_markerOffsetX, m_markerOffsetY);
+
+    for (int i = 0; i < aekPoints.size(); ++i) {
+        int sampleIdx = i / step;
+        int slotInSample = i % step;
+        while (m_samples.size() <= sampleIdx) {
+            SampleGroup newGrp;
+            ensureSampleSlots(newGrp);
+            m_samples.append(newGrp);
+        }
+
+        auto *marker = new MarkerItem(i + 1, m_markerRadius, m_markerFontSize, offset);
+        marker->setPos(aekPoints[i]);
+        m_scene->addItem(marker);
+
+        if (slotInSample < wingReq) {
+            m_samples[sampleIdx].wingMarkers[slotInSample] = marker;
+        } else if (hasProb && (slotInSample - wingReq) < 2) {
+            m_samples[sampleIdx].probMarkers[slotInSample - wingReq] = marker;
+        }
     }
+
+    rebuildMarkerNumbers();
     clearUndoHistory();
     setWorkMode(m_workMode);
     updateGroupList();
-    m_fitToWindow = false;
-    m_scale = qBound(0.05, scalePercent / 100.0, 15.0);
-    applyTransform();
-    updateZoomActions();
 
-    if (!m_samples.isEmpty()) {
-        int lastIdx = m_samples.size() - 1;
-        m_groupList->setCurrentRow(lastIdx);
-        const SampleGroup &lastGrp = m_samples[lastIdx];
-        int p6Slot = (lastGrp.wingMarkers.size() == 3) ? 1
-                   : (lastGrp.wingMarkers.size() == 7) ? 4 : 5;
-
-        QPointF focusPt;
-        bool hasPt = false;
-        if (p6Slot < lastGrp.wingMarkers.size() && lastGrp.wingMarkers[p6Slot]) {
-            focusPt = lastGrp.wingMarkers[p6Slot]->pos();
-            hasPt = true;
-        } else {
-            for (MarkerItem *m : lastGrp.wingMarkers) {
-                if (m) { focusPt = m->pos(); hasPt = true; break; }
-            }
-            if (!hasPt) {
-                for (MarkerItem *m : lastGrp.probMarkers) {
-                    if (m) { focusPt = m->pos(); hasPt = true; break; }
-                }
-            }
-        }
-
-        if (hasPt) {
-            centerOnClamped(focusPt);
-        }
-    }
-
+    applyLoadedFileView(hasCustomScale, hasCustomScale ? (scalePercent / 100.0) : 1.0, 0, 0, 0);
     updateBottomConsoleFileStatus(aekPath, imagePath, true);
-    updateTopConsoleForSample(-1);
+    if (!m_isFileLoadSummaryActive) {
+        updateTopConsoleForSample(-1);
+    }
     if (m_autoDetectDpi && m_imageDpiX <= 0.0 && currentSchemeHasProboscis()) {
+
         promptMissingDpiDialog();
     }
     setFileDirty(false);
@@ -3487,8 +3762,19 @@ void MainWindow::loadTpsFromPath(const QString &tpsPath)
     if (m_tabWidget) {
         m_tabWidget->setCurrentIndex(0);
     }
-    updateTopConsoleForSample(-1);
+    if (m_loadViewBehavior == 0 && samplesCount > 0) {
+        m_isFileLoadSummaryActive = true;
+        if (m_groupList) {
+            m_groupList->clearSelection();
+            m_groupList->setCurrentRow(-1);
+        }
+        showLoadedFileSummaryInTopConsole();
+    } else {
+        m_isFileLoadSummaryActive = false;
+        updateTopConsoleForSample(-1);
+    }
 }
+
 
 void MainWindow::populateReadOnlyGroupList(int count)
 {
@@ -3528,7 +3814,9 @@ void MainWindow::closeImage()
 
     m_hasFirstAnchor = false;
     m_autoModeSuppressed = false;
+    m_isFileLoadSummaryActive = false;
     m_hoveredIncompleteSample = -1;
+
     m_anchorPreviewItem = nullptr;
     m_selectedMarkers.clear();
     m_selectionRectItem = nullptr;
@@ -3539,6 +3827,8 @@ void MainWindow::closeImage()
     m_cachedGrayImage = QImage();
     m_originalImage = QImage();
     resetImageAdjustments(false);
+
+
     m_currentImagePath.clear();
     m_currentAmpPath.clear();
     m_currentOpenedFilePath.clear();
@@ -3636,8 +3926,15 @@ void MainWindow::updateGroupListHighlights()
             }
         }
 
-        // 2. Проверяем выход морфометрических индексов за допустимые границы (ошибка расстановки меток)
-        if (!hasError && m_lastAnalysis.valid) {
+        // 2. Проверяем флаг низкой достоверности авторазметки (требует визуальной проверки пользователем)
+        bool hasWarning = false;
+        if (!hasError && m_pixmapItem && i < m_samples.size() && m_samples[i].needsManualReview) {
+            hasWarning = true;
+            reason = m_samples[i].lowConfidenceHint;
+        }
+
+        // 3. Проверяем выход морфометрических индексов за допустимые границы (ошибка расстановки меток)
+        if (!hasError && !hasWarning && m_lastAnalysis.valid) {
             int resIdx = m_lastAnalysis.sampleNumbers.indexOf(i + 1);
             if (resIdx >= 0) {
                 QString errText = validateSampleMarkers(i, resIdx);
@@ -3652,7 +3949,12 @@ void MainWindow::updateGroupListHighlights()
             item->setBackground(QBrush(QColor("#DC2626")));
             item->setForeground(QBrush(Qt::white));
             item->setToolTip(reason);
+        } else if (hasWarning) {
+            item->setBackground(QBrush(QColor("#D97706")));
+            item->setForeground(QBrush(Qt::white));
+            item->setToolTip(reason);
         } else {
+
             // Сбрасываем индивидуальную заливку, чтобы применялся стандартный стиль QListWidget из applyTheme()
             item->setData(Qt::BackgroundRole, QVariant());
             item->setData(Qt::ForegroundRole, QVariant());
@@ -3817,6 +4119,8 @@ void MainWindow::showAboutDialog()
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+
+
     if (event->type() == QEvent::KeyPress) {
         auto *ke = static_cast<QKeyEvent *>(event);
         if (!m_tabWidget || m_tabWidget->currentIndex() == 0) {
@@ -4370,7 +4674,9 @@ if (event->type() == QEvent::MouseButtonDblClick) {
                     return true;
                 }
                 QGraphicsItem *clickedItem = m_scene->itemAt(scenePos, m_view->transform());
-                if (clickedItem == m_pixmapItem) {
+                bool isBadgeClick = (dynamic_cast<SampleBadgeItem *>(clickedItem) != nullptr) ||
+                                    (clickedItem && dynamic_cast<SampleBadgeItem *>(clickedItem->parentItem()) != nullptr);
+                if (clickedItem == m_pixmapItem || isBadgeClick) {
                     if (isPointInsideCompletedPart(scenePos)) {
                         setTopConsoleText("На этом крыле/хоботке уже проставлены все метки");
                         return true;
@@ -4383,9 +4689,8 @@ if (event->type() == QEvent::MouseButtonDblClick) {
                     return true;
                 }
 
-
-
                 }
+
                 }
     if (event->type() == QEvent::MouseMove && m_draggedMarker) {
         auto *mouseEvent = static_cast<QMouseEvent *>(event);
@@ -4423,12 +4728,19 @@ if (event->type() == QEvent::MouseButtonDblClick) {
                     }
                 }
 
+                MarkerItem *movedMarker = m_draggedMarker;
                 m_draggedMarker = nullptr;
                 for (SampleGroup &g : m_samples) {
+                    if (movedMarker && (g.wingMarkers.contains(movedMarker) || g.probMarkers.contains(movedMarker))) {
+                        g.needsManualReview = false;
+                        g.autoConfidence = 1.0;
+                        g.lowConfidenceHint.clear();
+                    }
                     g.predictedWingPts.clear();
                     g.predictedProbPts.clear();
                     g.predictionTried = false;
                 }
+
 
 
                 sortSamplesSpatially();
@@ -4438,7 +4750,14 @@ if (event->type() == QEvent::MouseButtonDblClick) {
                 runBackgroundAnalysis();
                 updateGroupListHighlights();
                 updateTopConsoleForSample(-1);
+                if (m_view && m_view->viewport()) {
+                    QPoint vpPos = m_view->viewport()->mapFromGlobal(QCursor::pos());
+                    if (m_view->viewport()->rect().contains(vpPos)) {
+                        updateHoverContext(m_view->mapToScene(vpPos));
+                    }
+                }
                 return true;
+
             }
         }
         if (event->type() == QEvent::MouseMove && m_isSelectingRect) {
@@ -4604,14 +4923,15 @@ QString MainWindow::validateSampleMarkers(int sampleIdx, int resIdx) const
         }
     }
 
-    // 4. Проверка длины хоботка Dh [5.0 .. 8.0 мм] (только когда DPI задан и длина в мм)
+    // 4. Проверка длины хоботка Dh [5.5 .. 8.0 мм] (только когда DPI задан и длина в мм)
     if (m_lastAnalysis.hasProboscis && m_lastAnalysis.probInMm) {
         double dh = m_lastAnalysis.probVals[resIdx];
-        if (dh < 5.0) {
-            return QString("Ошибка расстановки меток: вычисленное значение длины хоботка Dh = %1 мм менее пяти миллиметров. Проверьте расположение меток: %2")
+        if (dh < 5.5) {
+            return QString("Ошибка расстановки меток: вычисленное значение длины хоботка Dh = %1 мм меньше допустимого минимума (5.5 мм). Проверьте расположение меток: %2")
                     .arg(dh, 0, 'f', 2)
                     .arg(globalNumsForLandmarks({9, 10}));
         }
+
         if (dh > 8.0) {
             return QString("Ошибка расстановки меток: вычисленное значение длины хоботка Dh = %1 мм более восьми миллиметров. Проверьте расположение меток: %2")
                     .arg(dh, 0, 'f', 2)
@@ -4725,15 +5045,17 @@ void MainWindow::addMarkerAt(const QPointF &scenePos)
     } else if (!placeIntoWing && slotIdx < grp.probMarkers.size()) {
         grp.probMarkers[slotIdx] = marker;
     }
+    grp.needsManualReview = false;
+    grp.autoConfidence = 1.0;
+    grp.lowConfidenceHint.clear();
+
 
     if (m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
         grp.imgAdj = m_currentImgAdj;
         grp.imgAdj.hasCustom = !m_currentImgAdj.isDefault();
     }
 
-    if (!isSampleIncomplete(targetSample)) {
-        grp.hasManualGaps = false;
-    }
+
 
     // Сортируем образцы по их положению на снимке (по столбцам слева направо, внутри столбца сверху вниз)
     sortSamplesSpatially();
@@ -4780,6 +5102,7 @@ void MainWindow::addMarkerAt(const QPointF &scenePos)
 void MainWindow::removeMarker(MarkerItem *marker)
 {
     if (!marker) return;
+    m_selectedMarkers.removeAll(marker);
     UndoSnapshot beforeRemove = captureUndoSnapshot();
     for (int s = 0; s < m_samples.size(); ++s) {
         SampleGroup &grp = m_samples[s];
@@ -4790,7 +5113,6 @@ void MainWindow::removeMarker(MarkerItem *marker)
                 grp.hasLastWingPos = true;
             }
             grp.wingMarkers[wIdx] = nullptr;
-            grp.hasManualGaps = true;
             grp.predictedWingPts.clear();
             grp.predictedProbPts.clear();
             grp.predictionTried = false;
@@ -4832,7 +5154,7 @@ void MainWindow::removeMarker(MarkerItem *marker)
         int pIdx = grp.probMarkers.indexOf(marker);
         if (pIdx != -1) {
             grp.probMarkers[pIdx] = nullptr;
-            grp.hasManualGaps = true;
+
 
             m_scene->removeItem(marker);
             delete marker;
@@ -4962,49 +5284,365 @@ void MainWindow::removeSelectedMarkers()
         }
     }
     updateTopConsoleForSample(-1);
-
 }
+
 void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &rawP2)
 {
+    autoPlaceFromTwoAnchorsRefined(rawP1, rawP2);
+}
+namespace WingGeom {
+    constexpr double kBaseMm          = 2.65;   // эталонная длина отрезка P1–P2 крыла, мм
+    constexpr double kMinBaseMm       = 0.80;   // минимально допустимый базис, мм
+    constexpr double kRefineR         = 0.14;   // радиус окна субпиксельного уточнения узла жилки, мм
+    constexpr double kTipSearchMm     = 0.55;   // окно поиска и дотяжки кончика хоботка, мм
+    constexpr double kContrastMin     = 6.5;    // минимальный контраст признака (уровни сигнала)
+    constexpr double kFallbackPxPerMm = 23.622; // 600 dpi по умолчанию
+}
+
+double MainWindow::mmToPx(double mm, double fallbackLen12Px) const
+{
+    if (m_pxPerMmX > 0.0) return mm * m_pxPerMmX;
+    if (fallbackLen12Px > 0.0) {
+        return mm * (fallbackLen12Px / WingGeom::kBaseMm);
+    }
+    return mm * WingGeom::kFallbackPxPerMm;
+}
+
+NormPoint MainWindow::normalizeAgainstBase(const QPointF &p,
+                                                       const QPointF &p1,
+                                                       const QPointF &p2)
+{
+    NormPoint np;
+    const QPointF d = p2 - p1;
+    const double len = std::hypot(d.x(), d.y());
+    if (len < 1e-9) return np;
+    const QPointF ey(-d.y() / len, d.x() / len);
+    const QPointF rel = p - p1;
+    np.u = (rel.x() * d.x() + rel.y() * d.y()) / (len * len);
+    np.v = (rel.x() * ey.x() + rel.y() * ey.y()) / len;
+    np.valid = true;
+    return np;
+}
+
+QPointF MainWindow::denormalizeAgainstBase(const NormPoint &np,
+                                           const QPointF &p1,
+                                           const QPointF &p2)
+{
+    const QPointF d = p2 - p1;
+    const double len = std::hypot(d.x(), d.y());
+    const QPointF ey(-d.y() / len, d.x() / len);
+    return p1 + d * np.u + ey * (np.v * len);
+}
+
+MainWindow::RefinedPoint MainWindow::refineDarkStructure(const QPointF &imgPos,
+                                                         double radiusMm,
+                                                         double refLen12Px) const
+{
+    RefinedPoint out;
+    out.imgPos = imgPos;
+    out.refined = false;
+    out.contrast = 0.0;
+    if (m_cachedGrayImage.isNull()) return out;
+
+    const int W = m_cachedGrayImage.width();
+    const int H = m_cachedGrayImage.height();
+
+    double r = qBound(3.0, mmToPx(radiusMm, refLen12Px), 45.0);
+    QPointF c = imgPos;
+    const double r0 = r;
+    double lastBg = m_sheetBgGray;
+
+    for (int iter = 0; iter < 3; ++iter) {
+        const int ri = qMax(2, qRound(r));
+        const int x0 = qMax(0, qRound(c.x()) - ri), x1 = qMin(W - 1, qRound(c.x()) + ri);
+        const int y0 = qMax(0, qRound(c.y()) - ri), y1 = qMin(H - 1, qRound(c.y()) + ri);
+        if (x1 < x0 || y1 < y0) return out;
+
+        // Локальный фон плёнки ячейки: 75-й перцентиль яркости окна
+        int hist[256] = {0};
+        long cnt = 0;
+        for (int y = y0; y <= y1; ++y) {
+            const uchar *line = m_cachedGrayImage.constScanLine(y);
+            for (int x = x0; x <= x1; ++x) {
+                ++hist[line[x]];
+                ++cnt;
+            }
+        }
+        if (cnt <= 0) return out;
+
+        long acc = 0;
+        int bgLevel = 255;
+        for (int v = 255; v >= 0; --v) {
+            acc += hist[v];
+            if (acc >= (cnt * 25) / 100) {
+                bgLevel = v;
+                break;
+            }
+        }
+        const double bg = double(bgLevel);
+        lastBg = bg;
+
+        // Определяем масштаб насыщения контраста в окне, чтобы толстая птеростигма
+        // не перетягивала центроид с тонких перекрестий жилок
+        double maxDrop = 0.0;
+        for (int y = y0; y <= y1; ++y) {
+            const uchar *line = m_cachedGrayImage.constScanLine(y);
+            for (int x = x0; x <= x1; ++x) {
+                maxDrop = std::max(maxDrop, bg - double(line[x]));
+            }
+        }
+        if (maxDrop < WingGeom::kContrastMin) return out;
+
+        const double satCap = std::max(WingGeom::kContrastMin, maxDrop * 0.65);
+        double sw = 0.0, sx = 0.0, sy = 0.0;
+        for (int y = y0; y <= y1; ++y) {
+            const uchar *line = m_cachedGrayImage.constScanLine(y);
+            for (int x = x0; x <= x1; ++x) {
+                double drop = bg - double(line[x]);
+                if (drop <= maxDrop * 0.28) continue;
+                double wgt = std::min(drop, satCap);
+                sw += wgt;
+                sx += wgt * x;
+                sy += wgt * y;
+            }
+        }
+        if (sw <= 1e-6) return out;
+
+        const QPointF nc(sx / sw, sy / sw);
+        const double shift = std::hypot(nc.x() - c.x(), nc.y() - c.y());
+        c = nc;
+        if (shift < 0.35) break;
+        r = std::max(2.5, r * 0.72);
+    }
+
+    // Оценка пикового контраста жилки в микро-окрестности уточнённой точки
+    const int ri = qMax(2, qRound(r));
+    const int x0 = qMax(0, qRound(c.x()) - ri), x1 = qMin(W - 1, qRound(c.x()) + ri);
+    const int y0 = qMax(0, qRound(c.y()) - ri), y1 = qMin(H - 1, qRound(c.y()) + ri);
+    double peakDark = 0.0;
+    for (int y = y0; y <= y1; ++y) {
+        const uchar *line = m_cachedGrayImage.constScanLine(y);
+        for (int x = x0; x <= x1; ++x) {
+            peakDark = std::max(peakDark, lastBg - double(line[x]));
+        }
+    }
+    out.contrast = peakDark;
+
+    const double drift = std::hypot(c.x() - imgPos.x(), c.y() - imgPos.y());
+    if (drift <= r0 && out.contrast >= WingGeom::kContrastMin) {
+        out.imgPos = c;
+        out.refined = true;
+    }
+    return out;
+}
+
+MainWindow::RefinedPoint MainWindow::refineProboscisTipImg(const QPointF &imgTip,
+                                                           const QPointF &outwardDir,
+                                                           double searchMm,
+                                                           double refLen12Px) const
+{
+    RefinedPoint out;
+    out.imgPos = imgTip;
+    out.refined = false;
+    out.contrast = 0.0;
+    if (m_originalImage.isNull() && m_cachedGrayImage.isNull()) return out;
+
+    const QImage &rgb = m_originalImage;
+    const bool hasRgb = !rgb.isNull();
+    const int W = hasRgb ? rgb.width() : m_cachedGrayImage.width();
+    const int H = hasRgb ? rgb.height() : m_cachedGrayImage.height();
+
+    const double searchPx = mmToPx(searchMm, refLen12Px);
+    const int ri = qMax(4, qRound(searchPx));
+    const int cx = qRound(imgTip.x()), cy = qRound(imgTip.y());
+    const int x0 = qMax(0, cx - ri), x1 = qMin(W - 1, cx + ri);
+    const int y0 = qMax(0, cy - ri), y1 = qMin(H - 1, cy + ri);
+    if (x1 < x0 || y1 < y0) return out;
+
+    QPointF dir = outwardDir;
+    const double dl = std::hypot(dir.x(), dir.y());
+    if (dl < 1e-9) return out;
+    dir /= dl;
+    const QPointF perp(-dir.y(), dir.x());
+
+    // Канал поглощения хитина: 0.65*B + 0.35*G (рыжая глосса контрастна, серая тень слабая)
+    auto sampleChitin = [&](int x, int y) -> double {
+        if (hasRgb) {
+            QRgb px = reinterpret_cast<const QRgb *>(rgb.constScanLine(y))[x];
+            return 0.65 * qBlue(px) + 0.35 * qGreen(px);
+        }
+        return double(m_cachedGrayImage.constScanLine(y)[x]);
+    };
+
+    // Локальный фон по периметру окна поиска (независим от освещения листа)
+    QVector<double> borderVals;
+    borderVals.reserve(2 * (x1 - x0 + y1 - y0 + 2));
+    for (int x = x0; x <= x1; ++x) {
+        borderVals.append(sampleChitin(x, y0));
+        borderVals.append(sampleChitin(x, y1));
+    }
+    for (int y = y0 + 1; y < y1; ++y) {
+        borderVals.append(sampleChitin(x0, y));
+        borderVals.append(sampleChitin(x1, y));
+    }
+    double locBg = m_sheetBgGray;
+    if (!borderVals.isEmpty()) {
+        std::sort(borderVals.begin(), borderVals.end());
+        locBg = borderVals[qBound<qsizetype>(0, (borderVals.size() * 75) / 100, borderVals.size() - 1)];
+    }
+
+    // Узкий коридор поперёк оси хоботка (±0.28 мм), чтобы не цеплять соседние объекты
+    const double maxPerpPx = std::max(3.0, mmToPx(0.28, refLen12Px));
+
+    struct Pxl { int x, y; double w; double proj; };
+    QVector<Pxl> dark;
+    long total = 0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            ++total;
+            const double rx = x - imgTip.x();
+            const double ry = y - imgTip.y();
+            const double pPerp = std::abs(rx * perp.x() + ry * perp.y());
+            if (pPerp > maxPerpPx) continue;
+
+            const double wgt = locBg - sampleChitin(x, y);
+            if (wgt < 14.0) continue;
+            const double proj = rx * dir.x() + ry * dir.y();
+            dark.append({x, y, wgt, proj});
+        }
+    }
+    if (dark.isEmpty()) return out;
+
+    // Минимальная площадь кончика в физическом масштабе (мм²)
+    const double pxPerMm = mmToPx(1.0, refLen12Px);
+    const long minPx = qMax<long>(3, qRound(pxPerMm * pxPerMm * 0.008));
+    if (long(dark.size()) < minPx) return out;
+
+    // Верхние 20% тёмных пикселей вдоль наружной оси — это самый кончик
+    std::sort(dark.begin(), dark.end(),
+              [](const Pxl &a, const Pxl &b) { return a.proj > b.proj; });
+    const size_t take = std::max<size_t>(2, dark.size() / 5);
+
+    double sw = 0.0, sx = 0.0, sy = 0.0;
+    for (size_t i = 0; i < take; ++i) {
+        sw += dark[i].w;
+        sx += dark[i].w * dark[i].x;
+        sy += dark[i].w * dark[i].y;
+    }
+    if (sw <= 1e-6) return out;
+
+    out.imgPos = QPointF(sx / sw, sy / sw);
+    out.contrast = double(dark.size()) / std::max<long>(1, total);
+    const double drift = std::hypot(out.imgPos.x() - imgTip.x(),
+                                    out.imgPos.y() - imgTip.y());
+    if (drift <= searchPx * 1.15) {
+        out.refined = true;
+    }
+    return out;
+}
+
+void MainWindow::autoPlaceFromTwoAnchorsRefined(const QPointF &sceneP1,
+                                                const QPointF &sceneP2)
+{
     if (!m_pixmapItem) return;
-    int schemeIdx = m_schemeCombo->currentIndex();
+
+    int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
     if (schemeIdx == 0 || schemeIdx == 1) {
         setWorkMode(WorkMode::Mark);
         return;
     }
-    QVector<QPointF> predictedP = predictWingFromTwoAnchors(rawP1, rawP2);
+    // 1. Прогноз и проверки в физической метрике (мм)
+    const QPointF rawP1 = mapSceneToImage(sceneP1);
+    const QPointF rawP2 = mapSceneToImage(sceneP2);
+    const double rawLen12 = std::hypot(rawP2.x() - rawP1.x(), rawP2.y() - rawP1.y());
+    if (rawLen12 < mmToPx(WingGeom::kMinBaseMm, rawLen12)) {
+        setTopConsoleText("Слишком маленькое расстояние между P1 и P2");
+        return;
+    }
+
+    QVector<QPointF> predictedP = predictWingFromTwoAnchors(sceneP1, sceneP2);
     if (predictedP.size() < 8) {
         setTopConsoleText("Слишком маленькое расстояние между P1 и P2");
         return;
     }
+
     pushUndoSnapshot(captureUndoSnapshot());
-    QPointF v12 = predictedP[1] - predictedP[0];
-    double len12 = std::hypot(v12.x(), v12.y());
-    double angleDeg = qRadiansToDegrees(std::atan2(v12.y(), v12.x()));
-    QPointF ey(-v12.y() / len12, v12.x() / len12);
+
+    // 2. Субпиксельное уточнение узлов крыла в координатах исходного изображения
+    //    (опорные P1, P2 уже точно выставлены, уточняем внутренние перекрестия P3..P8)
+    QVector<QPointF> imgPts8(8);
+    QVector<int> weakSlots;
+    int refinedCount = 0;
+
+    for (int k = 0; k < 8; ++k) {
+        const QPointF imgPred = mapSceneToImage(predictedP[k]);
+        if (k < 2) {
+            imgPts8[k] = imgPred;
+            ++refinedCount;
+        } else {
+            const RefinedPoint rp = refineDarkStructure(imgPred, WingGeom::kRefineR, rawLen12);
+            imgPts8[k] = rp.imgPos;
+            if (rp.refined) {
+                ++refinedCount;
+            } else {
+                weakSlots.append(k);
+            }
+        }
+    }
+
+    // Защита топологии P4 < P3 и P5 < P6 < P7 вдоль оси P1 -> P2 после субпиксельной доводки
+    {
+        QPointF v12 = imgPts8[1] - imgPts8[0];
+        double len12 = std::hypot(v12.x(), v12.y());
+        if (len12 > 1e-6) {
+            QPointF ex = v12 / len12;
+            auto projU = [&](const QPointF &pt) -> double {
+                return QPointF::dotProduct(pt - imgPts8[0], ex);
+            };
+            if (projU(imgPts8[3]) > projU(imgPts8[2])) {
+                std::swap(imgPts8[3], imgPts8[2]);
+            }
+            std::array<QPointF, 3> cub = { imgPts8[4], imgPts8[5], imgPts8[6] };
+            std::sort(cub.begin(), cub.end(), [&](const QPointF &a, const QPointF &b) {
+                return projU(a) < projU(b);
+            });
+            imgPts8[4] = cub[0];
+            imgPts8[5] = cub[1];
+            imgPts8[6] = cub[2];
+        }
+    }
+
+    QVector<QPointF> scenePts8(8);
+    for (int k = 0; k < 8; ++k) {
+        scenePts8[k] = mapImageToScene(imgPts8[k]);
+    }
+
+    // 3. Оценка достоверности расстановки
+    const double wingConf = evaluateWingPlacementConfidence(m_originalImage, imgPts8, weakSlots);
+
+    // 4. Поиск хоботка + субпиксельное уточнение обоих кончиков вдоль оси хоботка
     bool needProboscis = (schemeIdx == 1 || schemeIdx == 3 || schemeIdx == 5);
-    QPointF probStart = predictedP[0] + ey * (len12 * 1.15);
-    QPointF probEnd   = predictedP[1] + ey * (len12 * 1.15);
+    QPointF probStart, probEnd;
     int probPixels = 0;
+    bool probFound = false;
+
     if (needProboscis) {
-        double padLeft = len12 * 0.90;
-        double padRight = len12 * 0.45;
-        double padTop = len12 * 0.25;
-        double padBottom = len12 * 1.85;
-        int w = qRound(padLeft + len12 + padRight);
-        int h = qRound(padTop + padBottom);
-        QTransform localToScene;
-        localToScene.translate(predictedP[0].x(), predictedP[0].y());
-        localToScene.rotate(angleDeg);
-        localToScene.translate(-padLeft, -padTop);
-        bool inv = false;
-        QTransform sceneToLocal = localToScene.inverted(&inv);
-        bool probFound = false;
-        if (inv) {
-            probFound = findProboscisTips(localToScene, sceneToLocal, w, h, padTop, len12, probStart, probEnd, probPixels);
+        probFound = detectSingleProboscisForWing(scenePts8, probStart, probEnd, probPixels);
+        if (probFound) {
+            const QPointF imgA = mapSceneToImage(probStart);
+            const QPointF imgB = mapSceneToImage(probEnd);
+            const QPointF probAxis = imgB - imgA;
+            if (std::hypot(probAxis.x(), probAxis.y()) > 1e-6) {
+                const RefinedPoint rA = refineProboscisTipImg(imgA, -probAxis,
+                                                              WingGeom::kTipSearchMm, rawLen12);
+                const RefinedPoint rB = refineProboscisTipImg(imgB,  probAxis,
+                                                              WingGeom::kTipSearchMm, rawLen12);
+                if (rA.refined) probStart = mapImageToScene(rA.imgPos);
+                if (rB.refined) probEnd   = mapImageToScene(rB.imgPos);
+            }
         }
 
-        if (!probFound) {
+        if (!probFound && !m_suppressNoProboscisWarning) {
             QMessageBox::warning(
                 this,
                 "Хоботок не обнаружен",
@@ -5023,7 +5661,6 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
             needProboscis = false;
             m_pendingDpiEstimateMode = 0;
 
-            // Если в выборке уже были образцы с хоботком — приводим существующие метки к схеме без хоботка
             if (!m_markers.isEmpty()) {
                 int oldWing = (noProbSchemeIdx == 0) ? 3 : (noProbSchemeIdx == 2) ? 7 : 8;
                 int oldStep = oldWing + 2;
@@ -5052,19 +5689,20 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
                 }
             }
         }
+        if (!probFound) {
+            m_pendingDpiEstimateMode = 0;
+        }
     }
 
-    QVector <QPointF>wingPoints;
-    switch (schemeIdx) {
-    case 2:
-    case 3:
-        wingPoints << predictedP[0] << predictedP[1] << predictedP[2]
-                      << predictedP[4] << predictedP[5] << predictedP[6] << predictedP[7];
-        break;
-    default:
-        wingPoints = predictedP;
-        break;
+    // 5. Подготовка слотов крыла в соответствии со схемой
+    QVector<QPointF> wingPoints;
+    if (schemeIdx == 2 || schemeIdx == 3) {
+        wingPoints << scenePts8[0] << scenePts8[1] << scenePts8[2]
+                   << scenePts8[4] << scenePts8[5] << scenePts8[6] << scenePts8[7];
+    } else {
+        wingPoints = scenePts8;
     }
+
     int refillSampleIdx = -1;
     for (int s = 0; s < m_samples.size(); ++s) {
         if (m_samples[s].activeWingCount() == 0 && m_samples[s].activeProbCount() > 0) {
@@ -5072,6 +5710,7 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
             break;
         }
     }
+
     QPointF offset(m_markerOffsetX, m_markerOffsetY);
     if (refillSampleIdx != -1) {
         SampleGroup &grp = m_samples[refillSampleIdx];
@@ -5081,6 +5720,10 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
             m->setPos(wingPoints[i]);
             m_scene->addItem(m);
             grp.wingMarkers[i] = m;
+        }
+        grp.normPts8.clear();
+        for (int k = 0; k < 8; ++k) {
+            grp.normPts8.append(normalizeAgainstBase(imgPts8[k], imgPts8[0], imgPts8[1]));
         }
         grp.hasLastWingPos = false;
         setWorkMode(m_workMode);
@@ -5097,6 +5740,8 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
                           .arg(refillSampleIdx + 1));
         return;
     }
+
+    // 6. Создание нового образца
     SampleGroup newGrp;
     ensureSampleSlots(newGrp);
     for (int i = 0; i < wingPoints.size() && i < newGrp.wingMarkers.size(); ++i) {
@@ -5105,7 +5750,7 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
         m_scene->addItem(m);
         newGrp.wingMarkers[i] = m;
     }
-    if (needProboscis && newGrp.probMarkers.size() == 2) {
+    if (needProboscis && probFound && newGrp.probMarkers.size() == 2) {
         QPointF probPts[2] = { probStart, probEnd };
         for (int j = 0; j < 2; ++j) {
             auto *m = new MarkerItem(1, m_markerRadius, m_markerFontSize, offset);
@@ -5114,13 +5759,29 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
             newGrp.probMarkers[j] = m;
         }
     }
+
+    newGrp.autoConfidence = wingConf;
+    newGrp.predictedWingPts = wingPoints;
+    newGrp.normPts8.reserve(8);
+    for (int k = 0; k < 8; ++k) {
+        newGrp.normPts8.append(normalizeAgainstBase(imgPts8[k], imgPts8[0], imgPts8[1]));
+    }
+    newGrp.predictionTried = true;
+    if (needProboscis && probFound) {
+        newGrp.predictedProbPts = { probStart, probEnd };
+    }
+
     if (m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
         newGrp.imgAdj = m_currentImgAdj;
         newGrp.imgAdj.hasCustom = !m_currentImgAdj.isDefault();
     }
+
     MarkerItem *firstNewMarker = nullptr;
     for (MarkerItem *m : newGrp.wingMarkers) {
-        if (m) { firstNewMarker = m; break; }
+        if (m) {
+            firstNewMarker = m;
+            break;
+        }
     }
 
     m_samples.append(newGrp);
@@ -5138,282 +5799,30 @@ void MainWindow::autoPlaceFromTwoAnchors(const QPointF &rawP1, const QPointF &ra
         }
     }
     setFileDirty(true);
-
     hideAnalysisTabs();
     if (m_batchMode == BatchMode::Merge) {
         syncCurrentPageToMergedData();
     } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
         syncCurrentInnerPageToSeparateData();
     }
-    int totalPlaced = wingPoints.size() + (needProboscis ? 2 : 0);
 
-
-
-    QString probInfo = needProboscis ? QString(" | хоботок: %1 px").arg(probPixels) : "";
-    setTopConsoleText(QString("Расставлено меток: %1 (угол крыла: %2°%3). Кликните P1 для следующего образца.")
-                      .arg(totalPlaced)
-                      .arg(angleDeg, 0, 'f', 1)
-                      .arg(probInfo));
     if (m_pendingDpiEstimateMode > 0 && m_imageDpiX <= 0.0) {
         estimateDpiFromFirstWing(m_pendingDpiEstimateMode == 1);
     }
     updateTopConsoleForSample(-1);
 
+    QPointF v12 = scenePts8[1] - scenePts8[0];
+    double angleDeg = qRadiansToDegrees(std::atan2(v12.y(), v12.x()));
+    int totalPlaced = wingPoints.size() + ((needProboscis && probFound) ? 2 : 0);
+    QString probInfo = (needProboscis && probFound) ? QString(" | хоботок: %1 px").arg(probPixels) : "";
+    setTopConsoleText(QString("Расставлено меток: %1 (угол: %2°, уточнено узлов: %3/8%4). Кликните P1 для следующего образца.")
+                      .arg(totalPlaced)
+                      .arg(angleDeg, 0, 'f', 1)
+                      .arg(refinedCount)
+                      .arg(probInfo));
 }
-bool MainWindow::findProboscisTips(const QTransform &localToScene, const QTransform &sceneToLocal,
-                                   int w, int h, double padTop, double len12,
-                                   QPointF &outStart, QPointF &outEnd, int &outPixels)
-{
-    outPixels = 0;
-    if (!m_pixmapItem || w < 30 || h < 30) return false;
-
-    QImage alignedColor(w, h, QImage::Format_RGB32);
-    alignedColor.fill(Qt::white);
-    {
-        QPainter colorPainter(&alignedColor);
-        colorPainter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        colorPainter.setTransform(sceneToLocal);
-        colorPainter.drawPixmap(0, 0, m_pixmapItem->pixmap());
-    }
-
-    int searchYStart = qBound(0, qRound(padTop + len12 * 0.65), h - 1);
-    int searchYEnd   = h - 1;
-    int subW = w;
-    int subH = searchYEnd - searchYStart + 1;
-    if (subW <= 20 || subH <= 20) return false;
-
-    double bgR = 0.0, bgG = 0.0, bgB = 0.0;
-    int bgSamples = 0;
-    int bandH = qMin(subH, qMax(6, subH / 8));
-    for (int sy = 0; sy < bandH; ++sy) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(alignedColor.constScanLine(searchYStart + sy));
-        for (int sx = 0; sx < subW; sx += 2) {
-            QRgb px = line[sx];
-            bgR += qRed(px);
-            bgG += qGreen(px);
-            bgB += qBlue(px);
-            bgSamples++;
-        }
-    }
-    if (bgSamples > 0) {
-        bgR /= bgSamples;
-        bgG /= bgSamples;
-        bgB /= bgSamples;
-    } else {
-        bgR = bgG = bgB = 240.0;
-    }
-
-    QVector<double> darkMap(subW * subH, 0.0);
-    QVector<double> colorMap(subW * subH, 0.0);
-    QVector<uchar> mask(subW * subH, 0);
-
-    for (int sy = 0; sy < subH; ++sy) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(alignedColor.constScanLine(searchYStart + sy));
-        for (int sx = 0; sx < subW; ++sx) {
-            QRgb px = line[sx];
-            double r = qRed(px);
-            double g = qGreen(px);
-            double b = qBlue(px);
-
-            double darkDiff = qMax(0.0, ((bgR + bgG + bgB) - (r + g + b)) / 3.0);
-            double warmDiff = qMax(0.0, (r - b) - (bgR - bgB));
-
-            darkMap[sy * subW + sx] = darkDiff;
-            colorMap[sy * subW + sx] = darkDiff + warmDiff * 1.2;
-
-            if (darkDiff > 68.0) {
-                mask[sy * subW + sx] = 1;
-            }
-        }
-    }
-
-    QVector<uchar> cleanMask(subW * subH, 0);
-    for (int sy = 1; sy < subH - 1; ++sy) {
-        for (int sx = 1; sx < subW - 1; ++sx) {
-            if (!mask[sy * subW + sx]) continue;
-            int cnt = 0;
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    cnt += mask[(sy + dy) * subW + (sx + dx)];
-                }
-            }
-            if (cnt >= 5) {
-                cleanMask[sy * subW + sx] = 1;
-            }
-        }
-    }
-
-    QVector<int> visited(subW * subH, 0);
-    QVector<QPoint> bestComp;
-    QVector<QPoint> queue;
-
-    for (int sy = 1; sy < subH - 1; ++sy) {
-        for (int sx = 1; sx < subW - 1; ++sx) {
-            int idx = sy * subW + sx;
-            if (!cleanMask[idx] || visited[idx]) continue;
-
-            queue.clear();
-            QVector<QPoint> comp;
-            queue.append(QPoint(sx, sy));
-            visited[idx] = 1;
-
-            int head = 0;
-            while (head < queue.size()) {
-                QPoint p = queue[head++];
-                comp.append(p);
-
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int nx = p.x() + dx;
-                        int ny = p.y() + dy;
-                        if (nx >= 0 && nx < subW && ny >= 0 && ny < subH) {
-                            int nIdx = ny * subW + nx;
-                            if (cleanMask[nIdx] && !visited[nIdx]) {
-                                visited[nIdx] = 1;
-                                queue.append(QPoint(nx, ny));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (comp.size() > bestComp.size()) {
-                bestComp = comp;
-            }
-        }
-    }
-
-    outPixels = bestComp.size();
-    if (bestComp.size() < 40) return false;
-
-    double sumW = 0.0, meanX = 0.0, meanY = 0.0;
-    for (const QPoint &p : bestComp) {
-        double gx = p.x();
-        double gy = searchYStart + p.y();
-        double weight = qMax(1.0, colorMap[p.y() * subW + p.x()]);
-        sumW += weight;
-        meanX += gx * weight;
-        meanY += gy * weight;
-    }
-    meanX /= sumW;
-    meanY /= sumW;
-
-    double cxx = 0.0, cyy = 0.0, cxy = 0.0;
-    for (const QPoint &p : bestComp) {
-        double gx = p.x() - meanX;
-        double gy = (searchYStart + p.y()) - meanY;
-        double weight = qMax(1.0, colorMap[p.y() * subW + p.x()]);
-        cxx += weight * gx * gx;
-        cyy += weight * gy * gy;
-        cxy += weight * gx * gy;
-    }
-
-    double axisAngle = 0.5 * std::atan2(2.0 * cxy, cxx - cyy);
-    QPointF axisDir(std::cos(axisAngle), std::sin(axisAngle));
-    if (axisDir.x() < 0.0) {
-        axisDir = -axisDir;
-    }
-    QPointF axisNorm(-axisDir.y(), axisDir.x());
-
-    double minProj = 1e9, maxProj = -1e9;
-    for (const QPoint &p : bestComp) {
-        double gx = p.x() - meanX;
-        double gy = (searchYStart + p.y()) - meanY;
-        double proj = gx * axisDir.x() + gy * axisDir.y();
-        if (proj < minProj) minProj = proj;
-        if (proj > maxProj) maxProj = proj;
-    }
-
-    double span = maxProj - minProj;
-    // Хоботок должен иметь достаточную длину относительно размера крыла (len12)
-    // и вытянутую форму (соотношение длины к толщине), иначе это фоновый шум/пылинка
-    double minExpectedSpan = len12 * 0.55;
-    if (span < minExpectedSpan) {
-        outPixels = 0;
-        return false;
-    }
-
-    double minPerp = 1e9, maxPerp = -1e9;
-    for (const QPoint &p : bestComp) {
-        double gx = p.x() - meanX;
-        double gy = (searchYStart + p.y()) - meanY;
-        double perp = gx * axisNorm.x() + gy * axisNorm.y();
-        if (perp < minPerp) minPerp = perp;
-        if (perp > maxPerp) maxPerp = perp;
-    }
-    double thickness = maxPerp - minPerp;
-    if (thickness <= 0.0 || (span / thickness) < 2.2) {
-        outPixels = 0;
-        return false;
-    }
-
-    double tipBand = qBound(4.0, span * 0.03, 14.0);
 
 
-    double leftPerpSum = 0.0, leftW = 0.0;
-    double rightPerpSum = 0.0, rightW = 0.0;
-
-    for (const QPoint &p : bestComp) {
-        double gx = p.x() - meanX;
-        double gy = (searchYStart + p.y()) - meanY;
-        double proj = gx * axisDir.x() + gy * axisDir.y();
-        double perp = gx * axisNorm.x() + gy * axisNorm.y();
-
-        if (proj <= minProj + tipBand) {
-            double wTip = 1.0 / (1.0 + (proj - minProj));
-            leftPerpSum += perp * wTip;
-            leftW += wTip;
-        }
-        if (proj >= maxProj - tipBand) {
-            double wTip = 1.0 / (1.0 + (maxProj - proj));
-            rightPerpSum += perp * wTip;
-            rightW += wTip;
-        }
-    }
-
-    double leftPerp = (leftW > 0.0) ? (leftPerpSum / leftW) : 0.0;
-    double rightPerp = (rightW > 0.0) ? (rightPerpSum / rightW) : 0.0;
-
-    QPointF locProbLeft  = QPointF(meanX, meanY) + axisDir * minProj + axisNorm * leftPerp;
-    QPointF locProbRight = QPointF(meanX, meanY) + axisDir * maxProj + axisNorm * rightPerp;
-
-    QPointF curCenter = locProbLeft;
-    int missStreak = 0;
-    int maxStepsLeft = qRound(span * 1.15);
-    for (int s = 1; s <= maxStepsLeft; ++s) {
-        QPointF probe = curCenter - axisDir;
-        double sumOffW = 0.0;
-        double weightedOff = 0.0;
-        int hitCount = 0;
-
-        for (int off = -7; off <= 7; ++off) {
-            QPointF p = probe + axisNorm * off;
-            int ix = qRound(p.x());
-            int iy = qRound(p.y()) - searchYStart;
-            if (ix >= 0 && ix < subW && iy >= 0 && iy < subH) {
-                double sc = colorMap[iy * subW + ix];
-                if (sc > 11.0) {
-                    weightedOff += off * sc;
-                    sumOffW += sc;
-                    hitCount++;
-                }
-            }
-        }
-
-        if (hitCount >= 2 && sumOffW > 0.0) {
-            missStreak = 0;
-            curCenter = probe + axisNorm * (weightedOff / sumOffW);
-            locProbLeft = curCenter;
-        } else {
-            missStreak++;
-            if (missStreak >= 4) break;
-        }
-    }
-
-    outStart = localToScene.map(locProbLeft);
-    outEnd   = localToScene.map(locProbRight);
-    return true;
-}
 
 
 QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &sceneRawP1, const QPointF &sceneRawP2)
@@ -5438,9 +5847,16 @@ QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &sceneRawP1
     int h = qRound(padTop + padBottom);
     if (w < 30 || h < 30) return emptyResult;
 
+    // Если крыло лежит справа налево (rawVec12.x() < 0), отражаем локальную ось Y вниз,
+    // чтобы внутри alignedCrop диск крыла ВСЕГДА находился снизу (как у левых крыльев)
+    bool flipLocalY = (rawVec12.x() < 0.0);
+
     QTransform localToScene;
     localToScene.translate(rawP1.x(), rawP1.y());
     localToScene.rotate(angleDeg);
+    if (flipLocalY) {
+        localToScene.scale(1.0, -1.0);
+    }
     localToScene.translate(-padLeft, -padTop);
 
     bool invertible = false;
@@ -5455,6 +5871,7 @@ QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &sceneRawP1
         painter.setTransform(sceneToLocal);
         painter.drawPixmap(0, 0, m_pixmapItem->pixmap());
     }
+
 
     QVector<double> integral((w + 1) * (h + 1), 0.0);
     for (int y = 0; y < h; ++y) {
@@ -5576,18 +5993,51 @@ QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &sceneRawP1
         }
         return estLocal;
     };
+    auto microSnapAnchor = [&](const QPointF &pt) -> QPointF {
+        int cx = qRound(pt.x());
+        int cy = qRound(pt.y());
+        int r = qBound(2, qRound(rawLen12 * 0.006), 5);
+        double sw = 0.0, sx = 0.0, sy = 0.0;
+        for (int dy = -r; dy <= r; ++dy) {
+            int y = cy + dy;
+            if (y < 0 || y >= h) continue;
+            for (int dx = -r; dx <= r; ++dx) {
+                int x = cx + dx;
+                if (x < 0 || x >= w) continue;
+                if (dx * dx + dy * dy > r * r) continue;
+                double v = veinMap[y * w + x];
+                if (v > 0.0) {
+                    double prox = std::exp(-(dx * dx + dy * dy) / (2.0 * r * r * 0.5));
+                    double wgt = v * prox;
+                    sw += wgt;
+                    sx += x * wgt;
+                    sy += y * wgt;
+                }
+            }
+        }
+        return (sw > 1e-6) ? QPointF(sx / sw, sy / sw) : pt;
+    };
+
     QPointF initLocP1(padLeft, padTop);
     QPointF initLocP2(padLeft + rawLen12, padTop);
-    QPointF locP1 = snapLocal(initLocP1, 0.015, 0.05);
+    QPointF locP1 = microSnapAnchor(initLocP1);
     occupiedLocal.append(locP1);
-    QPointF locP2 = snapLocal(initLocP2, 0.010, 0.05);
+    QPointF locP2 = microSnapAnchor(initLocP2);
     occupiedLocal.append(locP2);
+
     QPointF v12 = locP2 - locP1;
     double len12 = std::hypot(v12.x(), v12.y());
     QPointF ex(v12.x() / len12, v12.y() / len12);
     QPointF ey(-ex.y(), ex.x());
-    const double uRef[8] = { 0.0000, 1.0000, 0.4155, 0.3400, 0.4165, 0.5615, 0.6475, 0.4850 };
-    const double vRef[8] = { 0.0000, 0.0000, 0.0725, 0.0850, 0.2585, 0.3285, 0.3125, 0.5450 };
+    if (ey.y() < 0.0) {
+        ey = -ey;
+    }
+
+    const double uRef[8] = { 0.0000, 1.0000, 0.4109, 0.1389, 0.4057, 0.5372, 0.6224, 0.3877 };
+    const double vRef[8] = { 0.0000, 0.0000, 0.0450, 0.0594, 0.2300, 0.2855, 0.2735, 0.4971 };
+
+
+
     auto rawLocalPoint = [&](int idx) -> QPointF {
         return locP1 + ex * (len12 * uRef[idx]) + ey * (len12 * vRef[idx]);
     };
@@ -5866,12 +6316,60 @@ QVector<QPointF> MainWindow::predictWingFromTwoAnchors(const QPointF &sceneRawP1
         }
         occupiedLocal.append(locPredicted[7]);
     }
+
+    // Топологическая проверка и упорядочивание индексов P3..P8 относительно базиса P1 -> P2
+    auto projU = [&](const QPointF &pt) -> double {
+        return QPointF::dotProduct(pt - locP1, ex);
+    };
+    auto projV = [&](const QPointF &pt) -> double {
+        return QPointF::dotProduct(pt - locP1, ey);
+    };
+
+    // 1. P4 (индекс 3) всегда левее (ближе к P1), чем P3 (индекс 2)
+    if (projU(locPredicted[3]) > projU(locPredicted[2])) {
+        std::swap(locPredicted[3], locPredicted[2]);
+    }
+
+    // 2. Нижние кубитальные узлы P5 (4), P6 (5), P7 (6) всегда идут строго слева направо: P5 < P6 < P7
+    std::array<QPointF, 3> cubPts = { locPredicted[4], locPredicted[5], locPredicted[6] };
+    std::sort(cubPts.begin(), cubPts.end(), [&](const QPointF &a, const QPointF &b) {
+        return projU(a) < projU(b);
+    });
+    locPredicted[4] = cubPts[0];
+    locPredicted[5] = cubPts[1];
+    locPredicted[6] = cubPts[2];
+
+    // 3. Проверка P8 (дискоидальная точка, индекс 7): она всегда глубже по ey, чем P5, P6 и P7
+    for (int k = 4; k <= 6; ++k) {
+        if (projV(locPredicted[k]) > projV(locPredicted[7]) + len12 * 0.06) {
+            std::swap(locPredicted[k], locPredicted[7]);
+            // После обмена повторно выстраиваем P5 < P6 < P7 по оси ex
+            cubPts = { locPredicted[4], locPredicted[5], locPredicted[6] };
+            std::sort(cubPts.begin(), cubPts.end(), [&](const QPointF &a, const QPointF &b) {
+                return projU(a) < projU(b);
+            });
+            locPredicted[4] = cubPts[0];
+            locPredicted[5] = cubPts[1];
+            locPredicted[6] = cubPts[2];
+            break;
+        }
+    }
+
+    // 4. Верхний ряд (P4, P3) всегда выше по оси ey, чем нижний кубитальный ряд (P5, P6, P7)
+    if (projV(locPredicted[3]) > projV(locPredicted[4]) && projU(locPredicted[3]) > projU(locPredicted[4]) - len12 * 0.05) {
+        std::swap(locPredicted[3], locPredicted[4]);
+    }
+    if (projV(locPredicted[2]) > projV(locPredicted[5]) && std::abs(projU(locPredicted[2]) - projU(locPredicted[5])) < len12 * 0.12) {
+        std::swap(locPredicted[2], locPredicted[5]);
+    }
+
     QVector<QPointF> predictedP(8);
     for (int i = 0; i < 8; ++i) {
         predictedP[i] = mapImageToScene(localToScene.map(locPredicted[i]));
     }
     return predictedP;
 }
+
 
 void MainWindow::updateSampleContours()
 {
@@ -5899,8 +6397,8 @@ void MainWindow::updateSampleContours()
 
 
         if (aliveWingPts.size() >= 3) {
-            bool hasP1P2 = (wingPts >= 7 && grp.wingMarkers.size() >= 2 && grp.wingMarkers[0] && grp.wingMarkers[1]);
             if (hasP1P2) {
+
                 QPointF p1 = grp.wingMarkers[0]->pos();
                 QPointF p2 = grp.wingMarkers[1]->pos();
                 MarkerItem *m8 = grp.wingMarkers.last();
@@ -6081,8 +6579,13 @@ void MainWindow::calculateMorphometrics()
     QVector<QPointF> points;
     QVector<int> sampleNumbers;
     int incompleteCount = 0;
+    int unverifiedCount = 0;
     for (int s = 0; s < m_samples.size(); ++s) {
         const SampleGroup &grp = m_samples[s];
+        if (grp.needsManualReview) {
+            unverifiedCount++;
+            continue;
+        }
         if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
             for (MarkerItem *m : grp.wingMarkers) if (m) points.append(m->pos());
             if (hasProb) {
@@ -6093,13 +6596,16 @@ void MainWindow::calculateMorphometrics()
             incompleteCount++;
         }
     }
+
     m_lastAnalysis = AnalysisResult();
     calculateAndShowIndices(points, m_schemeCombo->currentIndex(), m_schemeCombo->currentText(), sampleNumbers);
-    if (incompleteCount > 0 && !sampleNumbers.isEmpty()) {
-        setTopConsoleText(QString("Рассчитано образцов: %1 (пропущено неполных образцов: %2)")
+    if ((incompleteCount > 0 || unverifiedCount > 0) && !sampleNumbers.isEmpty()) {
+        setTopConsoleText(QString("Рассчитано образцов: %1 (исключено: неполных — %2, требующих проверки достоверности — %3)")
                           .arg(sampleNumbers.size())
-                          .arg(incompleteCount));
+                          .arg(incompleteCount)
+                          .arg(unverifiedCount));
     }
+
 }
 
 void MainWindow::runBackgroundAnalysis()
@@ -6132,7 +6638,9 @@ void MainWindow::runBackgroundAnalysis()
                 bool hasProb = currentSchemeHasProboscis();
                 for (int s = 0; s < m_samples.size(); ++s) {
                     const SampleGroup &grp = m_samples[s];
+                    if (grp.needsManualReview) continue;
                     if (grp.activeWingCount() == wingReq && (!hasProb || grp.activeProbCount() == 2)) {
+
                         for (MarkerItem *m : grp.wingMarkers) if (m) allPoints.append(m->pos());
                         if (hasProb) {
                             for (MarkerItem *m : grp.probMarkers) if (m) allPoints.append(m->pos());
@@ -6154,10 +6662,11 @@ void MainWindow::runBackgroundAnalysis()
         m_lastAnalysis = runMorphometricAnalysis(allPoints, mainScheme, allSampleNumbers);
         return;
     }
-
     if (!m_pixmapItem && !m_tpsPoints.isEmpty()) {
-            return;
-        }
+        m_lastAnalysis = runMorphometricAnalysis(m_tpsPoints, m_tpsSchemeIdx);
+        return;
+    }
+
     int wingReq = expectedWingCount();
     bool hasProb = currentSchemeHasProboscis();
     QVector<QPointF> points;
@@ -6290,11 +6799,18 @@ AnalysisResult MainWindow::runMorphometricAnalysis(const QVector<QPointF> &point
                     double ny = dx12;
                     double vx = p8.x() - projH.x();
                     double vy = p8.y() - projH.y();
-                    double cross = nx * vy - ny * vx;
                     double dot = nx * vx + ny * vy;
+                    double cross = nx * vy - ny * vx;
+                    if (dot < 0.0) {
+                        // Крыло снято с обратной стороны (зеркально отражено):
+                        // направляем нормаль в сторону диска крыла (P8) и учитываем зеркальность
+                        dot = -dot;
+                        cross = -cross;
+                    }
                     dsaDeg = -qRadiansToDegrees(std::atan2(cross, dot));
                 }
             }
+
         }
 
         res.sampleNumbers[g] = (g < sampleNumbers.size()) ? sampleNumbers[g] : (g + 1);
@@ -6305,20 +6821,94 @@ AnalysisResult MainWindow::runMorphometricAnalysis(const QVector<QPointF> &point
         if (hasProboscis) {
             QPointF prob1 = points.at(base + wingPointsCount);
             QPointF prob2 = points.at(base + wingPointsCount + 1);
-            double dx = prob2.x() - prob1.x();
-            double dy = prob2.y() - prob1.y();
-            double lenPx = std::hypot(dx, dy);
-            res.probPxVals[g] = lenPx;
+            double dxChord = prob2.x() - prob1.x();
+            double dyChord = prob2.y() - prob1.y();
+            double chordPx = std::hypot(dxChord, dyChord);
+
+            double curvedPx = chordPx;
+            double curvedMm = (m_pxPerMmX > 0.0 && m_pxPerMmY > 0.0)
+                    ? std::hypot(dxChord / m_pxPerMmX, dyChord / m_pxPerMmY)
+                    : chordPx;
+
+            if (!m_cachedGrayImage.isNull() && chordPx >= 25.0) {
+                QPointF pStartImg = mapSceneToImage(prob1);
+                QPointF pEndImg   = mapSceneToImage(prob2);
+                QPointF vImg = pEndImg - pStartImg;
+                double imgChord = std::hypot(vImg.x(), vImg.y());
+
+                if (imgChord >= 25.0) {
+                    QPointF dir = vImg / imgChord;
+                    QPointF norm(-dir.y(), dir.x());
+                    int imgW = m_cachedGrayImage.width();
+                    int imgH = m_cachedGrayImage.height();
+
+                    const int numSegs = 16;
+                    int maxSearchOff = qBound(8, qRound(imgChord * 0.16), 75);
+                    QVector<QPointF> spinePts;
+                    spinePts.reserve(numSegs + 1);
+                    spinePts.append(pStartImg);
+
+                    for (int s = 1; s < numSegs; ++s) {
+                        double t = double(s) / numSegs;
+                        QPointF basePt = pStartImg + vImg * t;
+                        double sumW = 0.0;
+                        double sumOff = 0.0;
+                        int hits = 0;
+
+                        for (int off = -maxSearchOff; off <= maxSearchOff; ++off) {
+                            QPointF probe = basePt + norm * off;
+                            int ix = qRound(probe.x());
+                            int iy = qRound(probe.y());
+                            if (ix >= 0 && ix < imgW && iy >= 0 && iy < imgH) {
+                                double dark = m_sheetBgGray - m_cachedGrayImage.constScanLine(iy)[ix];
+                                if (dark > 22.0) {
+                                    double wgt = dark * std::exp(-(off * off) / (2.0 * maxSearchOff * maxSearchOff * 0.65));
+                                    sumW += wgt;
+                                    sumOff += off * wgt;
+                                    hits++;
+                                }
+                            }
+                        }
+
+                        if (hits >= 2 && sumW > 0.0) {
+                            spinePts.append(basePt + norm * (sumOff / sumW));
+                        } else {
+                            spinePts.append(basePt);
+                        }
+                    }
+                    spinePts.append(pEndImg);
+
+                    double accPx = 0.0;
+                    double accMm = 0.0;
+                    for (int i = 0; i + 1 < spinePts.size(); ++i) {
+                        double sdx = spinePts[i + 1].x() - spinePts[i].x();
+                        double sdy = spinePts[i + 1].y() - spinePts[i].y();
+                        accPx += std::hypot(sdx, sdy);
+                        if (m_pxPerMmX > 0.0 && m_pxPerMmY > 0.0) {
+                            accMm += std::hypot(sdx / m_pxPerMmX, sdy / m_pxPerMmY);
+                        }
+                    }
+
+                    if (accPx >= chordPx && accPx <= chordPx * 1.18) {
+                        curvedPx = accPx;
+                        if (m_pxPerMmX > 0.0 && m_pxPerMmY > 0.0) {
+                            curvedMm = accMm;
+                        }
+                    }
+                }
+            }
+
+            res.probPxVals[g] = curvedPx;
             if (m_pxPerMmX > 0.0 && m_pxPerMmY > 0.0) {
                 res.probInMm = true;
-                res.probVals[g] = std::hypot(dx / m_pxPerMmX, dy / m_pxPerMmY);
+                res.probVals[g] = curvedMm;
             } else {
                 res.probInMm = false;
-                res.probVals[g] = lenPx;
+                res.probVals[g] = curvedPx;
             }
         }
-    }
 
+}
     auto calcColumnStats = [](const QVector<double> &values) -> ColumnStats {
         ColumnStats st;
         int n = values.size();
@@ -6650,8 +7240,22 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
     }
     if (res.hasProboscis) {
         colProb = headers.size();
-        headers << "Длина\nхоботка";
+        headers << (res.probInMm ? "Длина\nхоботка, мм" : "Длина хоботка\n(пикселей)");
     }
+    if (m_resultsTitleLabel) {
+        if (res.hasProboscis && !res.probInMm) {
+            m_resultsTitleLabel->setText(
+                "Результаты морфометрии<br>"
+                "<span style='font-size: 9pt; color: #EF4444; font-weight: normal;'>"
+                "разрешение графического файла не определено - длина хоботка выводится в пикселях"
+                "</span>"
+            );
+        } else {
+            m_resultsTitleLabel->setText("Результаты морфометрии");
+        }
+    }
+
+
     int colBreed = headers.size();
     headers << "Предполагаемая\nпорода";
     int rowMean    = displayRowsCount + 1;
@@ -6807,18 +7411,26 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
             if (totalCols > 2) {
                 m_resultsTable->setSpan(row, 1, 1, totalCols - 1);
             }
+            bool isReviewSample = (m_pixmapItem != nullptr && idx < m_samples.size() && m_samples[idx].needsManualReview);
+            QString skipRowMsg = isReviewSample
+                    ? QString("Исключён из расчёта: требуется проверка меток (достоверность %1%)")
+                      .arg(qRound(m_samples[idx].autoConfidence * 100.0))
+                    : QString("На образце проставлены не все метки");
+            QString skipRowTip = isReviewSample ? m_samples[idx].lowConfidenceHint : skipRowMsg;
+
             for (int c = 1; c < totalCols; ++c) {
-                setCell(row, c, c == 1 ? "На образце проставлены не все метки" : "");
+                setCell(row, c, c == 1 ? skipRowMsg : "");
                 if (auto *cell = m_resultsTable->item(row, c)) {
-                    cell->setData(Qt::UserRole, 4);
-                    cell->setBackground(errBg);
-                    cell->setForeground(errFg);
-                    cell->setToolTip("На образце не проставлены все необходимые метки");
+                    cell->setData(Qt::UserRole, isReviewSample ? 3 : 4);
+                    cell->setBackground(isReviewSample ? (isDark ? QColor("#452E10") : QColor("#FEF3C7")) : errBg);
+                    cell->setForeground(isReviewSample ? (isDark ? QColor("#FDE047") : QColor("#92400E")) : errFg);
+                    cell->setToolTip(skipRowTip);
                     QFont f = cell->font();
                     f.setBold(true);
                     cell->setFont(f);
                 }
             }
+
             continue;
         }
 
@@ -6826,12 +7438,9 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
         if (colDsa != -1) setCell(row, colDsa, QString::number(res.dsaVals[g], 'f', 6));
         if (colHi != -1)  setCell(row, colHi,  QString::number(res.hiVals[g], 'f', 6));
         if (colProb != -1) {
-            if (res.probInMm) {
-                setCell(row, colProb, QString("%1 мм (%2 px)").arg(res.probVals[g], 0, 'f', 6).arg(res.probPxVals[g], 0, 'f', 2));
-            } else {
-                setCell(row, colProb, QString("%1 px").arg(res.probPxVals[g], 0, 'f', 6));
-            }
+            setCell(row, colProb, QString::number(res.probVals[g], 'f', 6));
         }
+
         setCell(row, colBreed, res.sampleBreedLabels[g]);
         int badCol = -1;
         double ci = res.ciVals[g];
@@ -6841,9 +7450,10 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
             badCol = colDsa;
         } else if (res.canCalcHi && (res.hiVals[g] < 0.523 || res.hiVals[g] > 1.537)) {
             badCol = colHi;
-        } else if (res.hasProboscis && res.probInMm && (res.probVals[g] < 5.0 || res.probVals[g] > 8.0)) {
+        } else if (res.hasProboscis && res.probInMm && (res.probVals[g] < 5.5 || res.probVals[g] > 8.0)) {
             badCol = colProb;
         }
+
 
 
         QString errText = validateSampleMarkers(sampleNum - 1, g);
@@ -6878,7 +7488,8 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
     fillStatsCells(1, res.statCi);
     if (colDsa != -1) fillStatsCells(colDsa, res.statDsa);
     if (colHi != -1)  fillStatsCells(colHi,  res.statHi);
-    if (colProb != -1) fillStatsCells(colProb, res.statProb, res.probInMm ? "мм" : "px");
+    if (colProb != -1) fillStatsCells(colProb, res.statProb);
+
         if (m_kartashevTable) {
             m_kartashevTable->reset();
             m_kartashevTable->clearSpans();
@@ -6966,12 +7577,13 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
         makeKItem(1, 2, "");
         makeKItem(2, 1, QString("%1 (%2 %)").arg(res.hybridCount).arg(res.hybridPct, 0, 'f', 1));
         makeKItem(2, 2, QString::number(res.scoreHybrid));
-        if (res.prevailingBreedIdx < 0 || res.hybridPct > res.prevailingPct) {
+        if (res.prevailingBreedIdx < 0) {
             makeKItem(3, 1, QString("Помесь (%1 %)").arg(res.hybridPct, 0, 'f', 1));
         } else {
             const BreedStandard &pb = m_breedStandards[res.prevailingBreedIdx];
             makeKItem(3, 1, QString("%1\n%2 %3 %").arg(pb.name, pb.latinName).arg(res.prevailingPct, 0, 'f', 2));
         }
+
         makeKItem(4, 1, QString::number(res.prevailingPct, 'f', 2) + " %");
         makeKItem(4, 2, QString::number(res.scorePrevailing));
         auto *itCiInt = makeKItem(5, 1, res.textCiIntegrity);
@@ -7017,7 +7629,7 @@ void MainWindow::populateResultsTables(const AnalysisResult &res)
 
         if (m_chartsWidget) {
             m_chartsWidget->updateData(res, m_breedStandards, m_samplePlotColor, isDark);
-            applyTheme(m_currentTheme);
+
         }
 
         updateResultsBottomConsole();
@@ -7102,8 +7714,9 @@ void MainWindow::zoomAt(double factor, const QPointF &viewPos)
 {
     if (!m_pixmapItem || !m_view) return;
 
-    QRectF imgRect = m_pixmapItem->boundingRect();
+    QRectF imgRect = m_pixmapItem->sceneBoundingRect();
     QSizeF vpSize = m_view->viewport()->size();
+
     if (imgRect.isEmpty() || vpSize.isEmpty()) return;
 
     double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
@@ -7332,8 +7945,9 @@ void MainWindow::updateZoomActions()
     // 3. Меню «Инструменты»
     double minScale = 0.05;
     if (canEditCanvas && m_view) {
-        QRectF imgRect = m_pixmapItem->boundingRect();
+        QRectF imgRect = m_pixmapItem->sceneBoundingRect();
         QSizeF vpSize = m_view->viewport()->size();
+
         if (!imgRect.isEmpty() && !vpSize.isEmpty()) {
             double fitScale = qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height());
             minScale = qMin(fitScale, 1.0);
@@ -7361,9 +7975,36 @@ void MainWindow::updateZoomActions()
 
     // 4. Меню «Режим»
     if (m_schemeCombo) m_schemeCombo->setEnabled(canEditCanvas);
+    if (m_traceModeCombo) {
+        m_traceModeCombo->setEnabled(canEditCanvas);
+        // Пункт «По двум точкам» (индекс 1) недоступен для схем на 3 метки
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_traceModeCombo->model())) {
+            if (auto *item2Pts = model->item(1)) {
+                bool allow2Pts = canEditCanvas && m_schemeCombo && m_schemeCombo->currentIndex() > 1;
+                item2Pts->setEnabled(allow2Pts);
+            }
+        }
+    }
+    bool isAutoTrace = (m_traceModeCombo && m_traceModeCombo->currentIndex() == 2);
+    if (m_autoConfidenceAct) {
+        m_autoConfidenceAct->setVisible(isAutoTrace);
+        m_autoConfidenceAct->setEnabled(canEditCanvas && isAutoTrace);
+    }
+    if (m_autoConfidenceCombo) {
+        m_autoConfidenceCombo->setEnabled(canEditCanvas && isAutoTrace);
+    }
+
+    if (m_startAutoTraceAct) {
+        m_startAutoTraceAct->setVisible(isAutoTrace);
+        m_startAutoTraceAct->setEnabled(canEditCanvas && isAutoTrace);
+    }
+
+
     if (m_modeMarkAct) m_modeMarkAct->setEnabled(canEditCanvas);
     if (m_modePanAct)  m_modePanAct->setEnabled(canEditCanvas);
     if (m_modeAutoAct) m_modeAutoAct->setEnabled(canEditCanvas && m_schemeCombo && m_schemeCombo->currentIndex() > 1);
+    if (m_autoScanSheetAct) m_autoScanSheetAct->setEnabled(canEditCanvas && m_schemeCombo && m_schemeCombo->currentIndex() > 1);
+
 
     if (m_showTemplateAct) m_showTemplateAct->setEnabled(onMainTab);
     if (m_showBreedsAct)   m_showBreedsAct->setEnabled(!onBreedsTab);
@@ -7417,14 +8058,14 @@ void MainWindow::updateZoomActions()
     if (m_toggleToolBarAct)    m_toggleToolBarAct->setEnabled(onMainTab);
 
     // 6. Меню «Справка»
-    if (m_helpAct)  m_helpAct->setEnabled(true);
-    if (m_aboutAct) m_aboutAct->setEnabled(true);
+    if (m_helpAct)         m_helpAct->setEnabled(true);
+    if (m_checkUpdatesAct) m_checkUpdatesAct->setEnabled(true);
+    if (m_aboutAct)        m_aboutAct->setEnabled(true);
+
     Q_UNUSED(onResultsTab);
     Q_UNUSED(onChartsTab);
 
 }
-
-
 
 void MainWindow::setDropHighlight(bool active)
 {
@@ -7449,6 +8090,7 @@ void MainWindow::openSettingsDialog()
         QColor probFillColor, probBorderColor, probTextColor;
         bool keepZoomPointAtEdges;
         bool highlightMarkerZone;
+        int loadViewBehavior;
         bool autoDetectDpi;
         double manualDpiX, manualDpiY;
         int autosaveIntervalSec;
@@ -7465,7 +8107,7 @@ void MainWindow::openSettingsDialog()
         m_wingBadgeFillColor, m_wingBadgeBorderColor, m_wingBadgeTextColor,
 
         m_probBadgeShape, m_probBadgeRadius, m_probBadgeFontSize, m_probBadgeOpacity, m_probPosPercent, m_probBadgeOffsetX, m_probBadgeOffsetY,
-        m_probBadgeFillColor, m_probBadgeBorderColor, m_probBadgeTextColor, m_keepZoomPointAtEdges, m_highlightMarkerZone,
+        m_probBadgeFillColor, m_probBadgeBorderColor, m_probBadgeTextColor, m_keepZoomPointAtEdges, m_highlightMarkerZone, m_loadViewBehavior,
 
         m_autoDetectDpi, m_manualDpiX, m_manualDpiY,
         m_autosaveIntervalSec, m_autosaveDisabled
@@ -7747,7 +8389,22 @@ void MainWindow::openSettingsDialog()
         highlightZoneCheck->setChecked(m_highlightMarkerZone);
         zoomLayout->addWidget(highlightZoneCheck);
         topGrid->addWidget(zoomGroup, 3, 0, 1, 2);
-        // 6. Группа: Интервал автосохранения, секунд
+
+    // 6. Группа: Поведение при загрузке сохраненного файла
+        auto *loadViewGroup = new QGroupBox("Поведение при загрузке сохраненного файла", &dlg);
+        auto *loadViewLayout = new QHBoxLayout(loadViewGroup);
+        loadViewLayout->setSpacing(12);
+        auto *loadViewCombo = new QComboBox(loadViewGroup);
+        loadViewCombo->addItem("Весь лист", 0);
+        loadViewCombo->addItem("Первый образец", 1);
+        loadViewCombo->addItem("Последний образец", 2);
+        loadViewCombo->setCurrentIndex(qBound(0, m_loadViewBehavior, 2));
+        loadViewLayout->addWidget(new QLabel("Показать:", loadViewGroup));
+        loadViewLayout->addWidget(loadViewCombo);
+        loadViewLayout->addStretch();
+        topGrid->addWidget(loadViewGroup, 4, 0, 1, 2);
+
+    // 7. Группа: Интервал автосохранения, секунд
         auto *autosaveGroup = new QGroupBox("Интервал автосохранения, секунд", &dlg);
         auto *autosaveLayout = new QHBoxLayout(autosaveGroup);
         autosaveLayout->setSpacing(12);
@@ -7765,7 +8422,8 @@ void MainWindow::openSettingsDialog()
         autosaveLayout->addWidget(autosaveSpin);
         autosaveLayout->addStretch();
         autosaveLayout->addWidget(disableAutosaveCheck);
-        topGrid->addWidget(autosaveGroup, 4, 0, 1, 2);
+        topGrid->addWidget(autosaveGroup, 5, 0, 1, 2);
+
 
     rootLayout->addLayout(topGrid);
     auto syncAndPreview = [&]() {
@@ -7799,7 +8457,9 @@ void MainWindow::openSettingsDialog()
         m_manualDpiY = dpiYSpin->value();
         m_keepZoomPointAtEdges = keepZoomPtCheck->isChecked();
         m_highlightMarkerZone  = highlightZoneCheck->isChecked();
+        m_loadViewBehavior     = loadViewCombo->currentIndex();
         applyMarkerSettings();
+
         updateSampleBadges();
         applyEffectiveDpi();
         m_autosaveDisabled = disableAutosaveCheck->isChecked();
@@ -7837,6 +8497,8 @@ void MainWindow::openSettingsDialog()
     connect(disableAutosaveCheck, &QCheckBox::toggled, &dlg, syncAndPreview);
     connect(autosaveSpin, &QSpinBox::valueChanged, &dlg, syncAndPreview);
     connect(highlightZoneCheck, &QCheckBox::toggled, &dlg, syncAndPreview);
+    connect(loadViewCombo, &QComboBox::currentIndexChanged, &dlg, syncAndPreview);
+
 
 
     auto *btnLayout = new QHBoxLayout();
@@ -7866,27 +8528,27 @@ void MainWindow::openSettingsDialog()
                     QMessageBox::No
                     );
         if (ans != QMessageBox::Yes) return;
-        mShapeCombo->setCurrentIndex(0);
-        mPenWidthSpin->setValue(2.0);
-        mRadiusSpin->setValue(10);
-        mFontSpin->setValue(14);
-        mOffXSpin->setValue(12);
-        mOffYSpin->setValue(-20);
-        m_markerNormalColor = Qt::red;
-        m_markerSelectedColor = QColor("#0078D7");
-        m_markerNormalTextColor = Qt::red;
-        m_markerSelectedTextColor = QColor("#0078D7");
+        mShapeCombo->setCurrentIndex(1);
+        mPenWidthSpin->setValue(1.5);
+        mRadiusSpin->setValue(2);
+        mFontSpin->setValue(11);
+        mOffXSpin->setValue(8);
+        mOffYSpin->setValue(7);
+        m_markerNormalColor = QColor("#192191");
+        m_markerSelectedColor = QColor("#20f919");
+        m_markerNormalTextColor = QColor("#192191");
+        m_markerSelectedTextColor = QColor("#192191");
         refreshColorButtonStyle(mNormColorBtn, m_markerNormalColor);
         refreshColorButtonStyle(mSelColorBtn, m_markerSelectedColor);
         refreshColorButtonStyle(mNormTxtBtn, m_markerNormalTextColor);
         refreshColorButtonStyle(mSelTxtBtn, m_markerSelectedTextColor);
         wShapeCombo->setCurrentIndex(0);
         wRadiusSpin->setValue(16);
-        wFontSpin->setValue(12);
+        wFontSpin->setValue(16);
         wOpacitySpin->setValue(100);
         wOffXSpin->setValue(0);
         wOffYSpin->setValue(0);
-        m_wingBadgeFillColor = QColor("#FFD54F");
+        m_wingBadgeFillColor = QColor("#ff7800");
         m_wingBadgeBorderColor = QColor("#222222");
         m_wingBadgeTextColor = QColor("#111111");
         refreshColorButtonStyle(wFillBtn, m_wingBadgeFillColor);
@@ -7899,7 +8561,7 @@ void MainWindow::openSettingsDialog()
         pPosSpin->setValue(75);
         pOffXSpin->setValue(0);
         pOffYSpin->setValue(0);
-        m_probBadgeFillColor = QColor("#FFD54F");
+        m_probBadgeFillColor = QColor("#ffd54f");
         m_probBadgeBorderColor = QColor("#222222");
         m_probBadgeTextColor = QColor("#111111");
         refreshColorButtonStyle(pFillBtn, m_probBadgeFillColor);
@@ -7908,10 +8570,13 @@ void MainWindow::openSettingsDialog()
         autoDpiCheck->setChecked(true);
         dpiXSpin->setValue(600.0);
         dpiYSpin->setValue(600.0);
+
         keepZoomPtCheck->setChecked(true);
-        highlightZoneCheck->setChecked(false);
+        highlightZoneCheck->setChecked(true);
+        loadViewCombo->setCurrentIndex(0);
         disableAutosaveCheck->setChecked(false);
-        autosaveSpin->setValue(60);
+        autosaveSpin->setValue(10);
+
 
         syncAndPreview();
     });
@@ -7963,7 +8628,9 @@ void MainWindow::openSettingsDialog()
         m_manualDpiY = backup.manualDpiY;
         m_keepZoomPointAtEdges = backup.keepZoomPointAtEdges;
         m_highlightMarkerZone  = backup.highlightMarkerZone;
+        m_loadViewBehavior     = backup.loadViewBehavior;
         applyMarkerSettings();
+
         updateSampleBadges();
         applyEffectiveDpi();
 
@@ -8312,7 +8979,7 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
         }
     }
     int globalHoveredRow = (hoveredSample >= 0) ? (sampleOffset + hoveredSample) : -1;
-    if (globalHoveredRow >= 0 && globalHoveredRow < m_groupList->count()) {
+    if (!m_isFileLoadSummaryActive && globalHoveredRow >= 0 && globalHoveredRow < m_groupList->count()) {
         if (m_groupList->currentRow() != globalHoveredRow) {
             m_groupList->setCurrentRow(globalHoveredRow);
             m_groupList->scrollToItem(m_groupList->item(globalHoveredRow));
@@ -8332,7 +8999,7 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
             m_modeMarkAct->setChecked(true);
             setWorkMode(WorkMode::Mark);
         }
-        if (m_workMode == WorkMode::Mark) {
+        if (m_workMode == WorkMode::Mark && !m_isFileLoadSummaryActive) {
             updateTopConsoleForSample(hoveredSample);
         }
     } else {
@@ -8346,7 +9013,7 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
             m_autoModeSuppressed = false;
             m_modeAutoAct->setChecked(true);
             setWorkMode(WorkMode::AutoTwoPts);
-        } else if (m_workMode == WorkMode::Mark) {
+        } else if (m_workMode == WorkMode::Mark && !m_isFileLoadSummaryActive) {
             if (hoveredSample != -1) {
                 updateTopConsoleForSample(hoveredSample);
             } else if (wasInsideIncomplete) {
@@ -8354,11 +9021,23 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
             }
         }
     }
+
+    bool overMarker = false;
+    if (m_scene && m_view) {
+        QGraphicsItem *itemAtCursor = m_scene->itemAt(scenePos, m_view->transform());
+        MarkerItem *hoveredMarker = dynamic_cast<MarkerItem *>(itemAtCursor);
+        if (!hoveredMarker && itemAtCursor && itemAtCursor->parentItem()) {
+            hoveredMarker = dynamic_cast<MarkerItem *>(itemAtCursor->parentItem());
+        }
+        overMarker = (hoveredMarker != nullptr);
+    }
+
     bool overImage = m_pixmapItem->contains(m_pixmapItem->mapFromScene(scenePos));
     bool outsideImage = !overImage;
     bool overComplete = overImage && isPointInsideCompletedPart(scenePos);
     bool forbiddenZone = overImage && !overComplete && isPointForbiddenOutsideMarkerZone(scenePos);
-    bool inMarkerZone = overImage && !overComplete && !forbiddenZone && isPointNearMissingLandmark(scenePos);
+    bool inMarkerZone = overImage && !overComplete && !forbiddenZone && !overMarker && isPointNearMissingLandmark(scenePos);
+
 
     bool shouldInvert = false;
 
@@ -8386,6 +9065,7 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
         }
     }
 
+    m_cursorOverMarker = overMarker;
     m_cursorOverCompleteSample = overComplete;
     m_cursorOutsideImage = outsideImage;
     m_cursorForbiddenZone = forbiddenZone;
@@ -8393,8 +9073,9 @@ void MainWindow::updateHoverContext(const QPointF &scenePos)
     m_cursorInverted = shouldInvert;
     applyCursorStyle(m_cursorStyle);
 
-
 }
+
+
 
 void MainWindow::promptMissingDpiDialog()
 {
@@ -9081,7 +9762,13 @@ void MainWindow::onBreedsCellChanged(int row, int col)
         m_hoveredBreedRow = -1;
         updateBreedsHoverHighlight(-1, -1);
 
+        if (m_pixmapItem || !m_tpsPoints.isEmpty() || !m_mergedPages.isEmpty()) {
+            runBackgroundAnalysis();
+            updateGroupListHighlights();
+            updateTopConsoleForSample(-1);
         }
+        }
+
         void MainWindow::onBreedsTableContextMenu(const QPoint &pos)
         {
             if (!m_breedsTable) return;
@@ -9241,6 +9928,13 @@ void MainWindow::onBreedsCellChanged(int row, int col)
 
                 m_breedsTable->setFocus();
                 m_breedsTable->setCurrentCell(insertTableRow, 1);
+                if (auto *firstIt = m_breedsTable->item(insertTableRow, 1)) {
+                    m_breedsTable->editItem(firstIt);
+                    if (auto *editor = m_breedsTable->findChild<QLineEdit *>()) {
+                        editor->selectAll();
+                    }
+                }
+
 
                 if (m_breedsHintLabel) {
                     m_breedsHintLabel->setText(
@@ -9453,7 +10147,6 @@ void MainWindow::updateTopConsoleForSample(int sampleIdx)
                         : QString("%1 px").arg(m_lastAnalysis.probPxVals[resIdx], 0, 'f', 1);
                 metrics << QString("Dh = %1").arg(badge(dhStr));
             }
-
             const QString centerHtml = "Промеры:&nbsp;&nbsp;" + metrics.join("&nbsp;&nbsp;&nbsp;");
             const QString rightHtml = QString("Порода: %1").arg(badge(m_lastAnalysis.sampleBreedLabels[resIdx]));
             setTopConsoleSections(leftHtml, centerHtml, rightHtml);
@@ -9476,7 +10169,6 @@ void MainWindow::updateTopConsoleForSample(int sampleIdx)
     }
 
     // Определяем индекс образца (если не передан — берём текущий в боковой панели или последний)
-
     int sampleOffset = (m_batchMode == BatchMode::Merge && m_currentMergedPageIdx >= 0 && m_currentMergedPageIdx < m_mergedPages.size())
             ? m_mergedPages[m_currentMergedPageIdx].startSampleIndex
             : 0;
@@ -9521,6 +10213,15 @@ void MainWindow::updateTopConsoleForSample(int sampleIdx)
     }
 
     const QString leftHtml = QString("Образец: %1").arg(badge(QString("№%1").arg(globalSampleNum)));
+
+    if (grp.needsManualReview && missingNums.isEmpty()) {
+        setTopConsoleSections(
+                    leftHtml,
+                    QString("<b><font color='#F59E0B'>%1</font></b>").arg(grp.lowConfidenceHint.toHtmlEscaped()),
+                    "Подвиньте метку ЛКМ для подтверждения"
+                    );
+        return;
+    }
 
     // Если на образце не хватает меток для расчёта
     if (!missingNums.isEmpty()) {
@@ -9571,6 +10272,98 @@ void MainWindow::updateTopConsoleForSample(int sampleIdx)
         setTopConsoleSections(leftHtml, "Образец размечен полностью", "");
     }
 }
+
+void MainWindow::showLoadedFileSummaryInTopConsole()
+{
+    if (!m_topConsoleLabel) return;
+
+    bool isDark = (m_currentTheme == AppTheme::Dark);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    if (m_currentTheme == AppTheme::System)
+        isDark = (qApp->styleHints()->colorScheme() == Qt::ColorScheme::Dark);
+#endif
+    const QString badgeBg = isDark ? "#52525B" : "#DCE0E7";
+    const QString badgeFg = isDark ? "#FFFFFF" : "#111111";
+
+    auto badge = [&](const QString &text) -> QString {
+        return QString("<span style='background-color: %1; color: %2;'>&nbsp;%3&nbsp;</span>")
+                .arg(badgeBg, badgeFg, text.toHtmlEscaped());
+    };
+
+    const QString filePath = m_currentOpenedFilePath.isEmpty() ? m_currentImagePath : m_currentOpenedFilePath;
+    const QString fileName = QFileInfo(filePath).fileName();
+
+    if (!m_lastAnalysis.valid && (!m_samples.isEmpty() || !m_tpsPoints.isEmpty() || !m_mergedPages.isEmpty())) {
+        runBackgroundAnalysis();
+    }
+
+    int totalSamples = 0;
+    QStringList badSampleNums;
+
+    if (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty()) {
+        totalSamples = totalMergedSamplesCount();
+        for (int g = 0; g < totalSamples; ++g) {
+            int sampleNum = g + 1;
+            int resIdx = m_lastAnalysis.valid ? m_lastAnalysis.sampleNumbers.indexOf(sampleNum) : -1;
+            if (resIdx < 0 || !validateSampleMarkers(g, resIdx).isEmpty()) {
+                badSampleNums << QString("№%1").arg(sampleNum);
+            }
+        }
+    } else if (m_pixmapItem && !m_samples.isEmpty()) {
+        totalSamples = m_samples.size();
+        for (int s = 0; s < totalSamples; ++s) {
+            int sampleNum = s + 1;
+            if (isSampleIncomplete(s) || m_samples[s].needsManualReview) {
+                badSampleNums << QString("№%1").arg(sampleNum);
+                continue;
+            }
+            int resIdx = m_lastAnalysis.valid ? m_lastAnalysis.sampleNumbers.indexOf(sampleNum) : -1;
+            if (resIdx < 0 || !validateSampleMarkers(s, resIdx).isEmpty()) {
+                badSampleNums << QString("№%1").arg(sampleNum);
+            }
+        }
+    } else if (m_lastAnalysis.valid) {
+        totalSamples = m_lastAnalysis.fullGroups;
+        for (int i = 0; i < totalSamples; ++i) {
+            int sampleNum = m_lastAnalysis.sampleNumbers[i];
+            if (!validateSampleMarkers(sampleNum - 1, i).isEmpty()) {
+                badSampleNums << QString("№%1").arg(sampleNum);
+            }
+        }
+    }
+    int mod100 = totalSamples % 100;
+    int mod10  = totalSamples % 10;
+    QString verbWord   = "Обработано";
+    QString sampleWord = "образцов";
+    if (mod100 < 11 || mod100 > 19) {
+        if (mod10 == 1) {
+            verbWord   = "Обработан";
+            sampleWord = "образец";
+        } else if (mod10 >= 2 && mod10 <= 4) {
+            sampleWord = "образца";
+        }
+    }
+
+    const QString leftHtml = QString("Загружен файл %1.&nbsp;&nbsp;%2 %3 %4.")
+            .arg(badge(fileName), verbWord, badge(QString::number(totalSamples)), sampleWord);
+
+    QString rightHtml;
+    if (totalSamples == 0) {
+        rightHtml = "Нет размеченных образцов";
+    } else if (badSampleNums.isEmpty()) {
+        rightHtml = "Выхода образцов за пределы 1-40 классов не обнаружено";
+    } else {
+        const QString checkWord = (badSampleNums.size() == 1) ? "образца" : "образцов";
+        rightHtml = QString("<u><b><font color='#EF4444'>Необходима проверка %1 %2</font></b></u>")
+                .arg(checkWord, badSampleNums.join(", ").toHtmlEscaped());
+    }
+
+
+
+    setTopConsoleSections(leftHtml, "", rightHtml);
+}
+
+
 
 void MainWindow::updateBottomConsoleContext()
 {
@@ -9768,64 +10561,124 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
     clearSessionLock();
 
     m_lastOpenDir = QFileInfo(filePaths.first()).absolutePath();
-
     saveSettings();
 
-        if (filePaths.size() == 1) {
-            m_batchMode = BatchMode::Single;
-            m_isSavedMergedFile = false;
-            m_mergedPages.clear();
-            m_currentMergedPageIdx = -1;
-            m_separateFiles.clear();
-            m_separateViewStates.clear();
-            m_currentSeparateIdx = -1;
-            m_separateInnerPages.clear();
-            m_currentSeparateInnerIdx = -1;
-            setFileDirty(false);
+    if (filePaths.size() == 1) {
+        m_batchMode = BatchMode::Single;
+        m_isSavedMergedFile = false;
+        m_mergedPages.clear();
+        m_currentMergedPageIdx = -1;
+        m_separateFiles.clear();
+        m_separateViewStates.clear();
+        m_currentSeparateIdx = -1;
+        m_separateInnerPages.clear();
+        m_currentSeparateInnerIdx = -1;
+        setFileDirty(false);
 
-
-
-            const QString &filePath = filePaths.first();
-            if (filePath.endsWith(".tps", Qt::CaseInsensitive)) {
-                loadTpsFromPath(filePath);
-            } else if (filePath.endsWith(".aek", Qt::CaseInsensitive)) {
-                loadAekFromPath(filePath);
-            } else if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
-                loadAmpFromPath(filePath);
-            } else if (!QImageReader::imageFormat(filePath).isEmpty()) {
-                loadImageFromPath(filePath);
-            } else {
-                setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
-            }
-            return;
+        const QString &filePath = filePaths.first();
+        if (filePath.endsWith(".tps", Qt::CaseInsensitive)) {
+            loadTpsFromPath(filePath);
+        } else if (filePath.endsWith(".aek", Qt::CaseInsensitive)) {
+            loadAekFromPath(filePath);
+        } else if (filePath.endsWith(".amp", Qt::CaseInsensitive)) {
+            loadAmpFromPath(filePath);
+        } else if (!QImageReader::imageFormat(filePath).isEmpty()) {
+            loadImageFromPath(filePath);
+        } else {
+            setTopConsoleSections("", "<i><font color='red'>ДАННЫЙ ФАЙЛ НЕ ПОДДЕРЖИВАЕТСЯ!</font></i>", "");
         }
-
-        QMessageBox msgBox(this);
-        msgBox.setWindowTitle("Запрос режима обработки файлов");
-        msgBox.setIcon(QMessageBox::Warning);
-        msgBox.setText("<table width=\"100%\"><tr><td width=\"100%\" align=\"justify\">Вы выбрали для открытия несколько файлов. "
-                       "Если вы хотите их склеить в один файл, нажмите кнопку СКЛЕИТЬ ФАЙЛЫ. Будет сформирован сводный файл с результатами. "
-                       "Если вы хотите обработать каждый файл раздельно, нажмите кнопку ОБРАБОТАТЬ РАЗДЕЛЬНО. "
-                       "В этом случае после обработки каждого загруженного изображения Вам будет предложено сохранить файл. "
-                       "Навигация между загруженными изображениями производится кнопками ← или → на клавиатуре компьютера (а между листами многостраничного файла — кнопками ↑ или ↓). "
-                       "Нажатие на кнопку ОТМЕНА отменит загрузку и вы сможете выбирать файлы заново.</td></tr></table>");
-
-
-        QPushButton *mergeBtn  = msgBox.addButton("Склеить файлы", QMessageBox::AcceptRole);
-        QPushButton *sepBtn    = msgBox.addButton("Обработать раздельно", QMessageBox::ApplyRole);
-        QPushButton *cancelBtn = msgBox.addButton("Отмена", QMessageBox::DestructiveRole);
-        Q_UNUSED(cancelBtn);
-
-        msgBox.exec();
-        QAbstractButton *clicked = msgBox.clickedButton();
-        if (clicked == mergeBtn) {
-            startMergeMode(filePaths);
-        } else if (clicked == sepBtn) {
-            startSeparateMode(filePaths);
-        }
+        return;
     }
 
-    bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outPage) const
+    QDialog dlg(this);
+    dlg.setWindowTitle("Запрос режима обработки файлов");
+    dlg.setMinimumWidth(560);
+
+    auto *rootLay = new QVBoxLayout(&dlg);
+    rootLay->setContentsMargins(16, 16, 16, 14);
+    rootLay->setSpacing(14);
+
+    auto *topRow = new QHBoxLayout();
+    topRow->setSpacing(12);
+
+    auto *iconLbl = new QLabel(&dlg);
+    iconLbl->setPixmap(style()->standardIcon(QStyle::SP_MessageBoxWarning).pixmap(36, 36));
+    iconLbl->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
+
+    auto *descLbl = new QLabel(
+        "<div style='text-align: justify;'>"
+        "Вы выбрали для открытия несколько файлов.<br><br>"
+        "• <b>Склеить файлы</b> — объединяет все выбранные файлы в единую сводную выборку с общим расчётом.<br>"
+        "• <b>Пакетная обработка → Ручная</b> — последовательная ручная обработка каждого изображения "
+        "(навигация клавишами <b>←</b> / <b>→</b>, между листами — <b>↑</b> / <b>↓</b>).<br>"
+        "• <b>Пакетная обработка → Авто</b> — автоматическая расстановка меток на всех изображениях списка "
+        "с сохранением готовых файлов <code>.amp</code> в новую папку."
+        "</div>",
+        &dlg
+    );
+    descLbl->setWordWrap(true);
+    descLbl->setTextFormat(Qt::RichText);
+
+    topRow->addWidget(iconLbl, 0);
+    topRow->addWidget(descLbl, 1);
+    rootLay->addLayout(topRow);
+
+    auto *bottomRow = new QHBoxLayout();
+    bottomRow->setSpacing(10);
+
+    auto *mergeBtn = new QPushButton("Склеить файлы", &dlg);
+    mergeBtn->setMinimumHeight(32);
+    mergeBtn->setCursor(Qt::PointingHandCursor);
+
+    auto *batchGroup = new QGroupBox("Пакетная обработка", &dlg);
+    auto *batchLay = new QHBoxLayout(batchGroup);
+    batchLay->setContentsMargins(10, 6, 10, 8);
+    batchLay->setSpacing(8);
+
+    auto *manualBtn = new QPushButton("Ручная", batchGroup);
+    manualBtn->setMinimumWidth(90);
+    manualBtn->setMinimumHeight(28);
+    manualBtn->setCursor(Qt::PointingHandCursor);
+
+    auto *autoBtn = new QPushButton("Авто", batchGroup);
+    autoBtn->setMinimumWidth(90);
+    autoBtn->setMinimumHeight(28);
+    autoBtn->setCursor(Qt::PointingHandCursor);
+
+    batchLay->addWidget(manualBtn);
+    batchLay->addWidget(autoBtn);
+
+    auto *cancelBtn = new QPushButton("Отмена", &dlg);
+    cancelBtn->setMinimumHeight(32);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+
+    bottomRow->addWidget(mergeBtn, 0, Qt::AlignBottom);
+    bottomRow->addWidget(batchGroup, 0, Qt::AlignBottom);
+    bottomRow->addStretch(1);
+    bottomRow->addWidget(cancelBtn, 0, Qt::AlignBottom);
+    rootLay->addLayout(bottomRow);
+
+    int chosenMode = 0; // 0 = отмена, 1 = склейка, 2 = ручная пакетная, 3 = авто пакетная
+    connect(mergeBtn,  &QPushButton::clicked, &dlg, [&]() { chosenMode = 1; dlg.accept(); });
+    connect(manualBtn, &QPushButton::clicked, &dlg, [&]() { chosenMode = 2; dlg.accept(); });
+    connect(autoBtn,   &QPushButton::clicked, &dlg, [&]() { chosenMode = 3; dlg.accept(); });
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted || chosenMode == 0) {
+        return;
+    }
+
+    if (chosenMode == 1) {
+        startMergeMode(filePaths);
+    } else if (chosenMode == 2) {
+        startSeparateMode(filePaths);
+    } else if (chosenMode == 3) {
+        startBatchAutoMode(filePaths);
+    }
+}
+
+
+bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outPage) const
     {
         outPage = MergedPageData();
         outPage.sourcePath = filePath;
@@ -10028,7 +10881,18 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                             pg.fitToWindow = po["fitToWindow"].toBool(true);
                             pg.hScroll = po["hScroll"].toInt(0);
                             pg.vScroll = po["vScroll"].toInt(0);
+                            if (po.contains("imageAdjustments") && po["imageAdjustments"].isObject()) {
+                                QJsonObject ao = po["imageAdjustments"].toObject();
+                                pg.imgAdj.angleDeg   = ao["angleDeg"].toDouble(0.0);
+                                pg.imgAdj.flipH      = ao["flipH"].toBool(false);
+                                pg.imgAdj.flipV      = ao["flipV"].toBool(false);
+                                pg.imgAdj.brightness = ao["brightness"].toInt(0);
+                                pg.imgAdj.contrast   = ao["contrast"].toInt(0);
+                                pg.imgAdj.saturation = ao["saturation"].toInt(0);
+                                pg.imgAdj.hasCustom  = !pg.imgAdj.isDefault();
+                            }
                             for (const QJsonValue &mv : po["markers"].toArray()) {
+
                                 QJsonObject mo = mv.toObject();
                                 pg.points.append(QPointF(mo["x"].toDouble(), mo["y"].toDouble()));
                             }
@@ -10065,28 +10929,33 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         setFileDirty(false);
 
         recalculateMergedRanges();
-
         int firstImgIdx = -1;
+        int firstDigitizedImgIdx = -1;
         int lastDigitizedImgIdx = -1;
         for (int i = 0; i < m_mergedPages.size(); ++i) {
             if (m_mergedPages[i].hasImage) {
                 if (firstImgIdx < 0) firstImgIdx = i;
                 if (m_mergedPages[i].sampleCount > 0) {
+                    if (firstDigitizedImgIdx < 0) firstDigitizedImgIdx = i;
                     lastDigitizedImgIdx = i;
                 }
             }
         }
 
-        int targetPageIdx = (lastDigitizedImgIdx >= 0) ? lastDigitizedImgIdx : firstImgIdx;
+        int targetPageIdx = firstImgIdx;
+        int focusGlobalSample = -1;
+        if (m_loadViewBehavior == 1 && firstDigitizedImgIdx >= 0) {
+            targetPageIdx = firstDigitizedImgIdx;
+            focusGlobalSample = m_mergedPages[firstDigitizedImgIdx].startSampleIndex;
+        } else if (m_loadViewBehavior == 2 && lastDigitizedImgIdx >= 0) {
+            targetPageIdx = lastDigitizedImgIdx;
+            focusGlobalSample = m_mergedPages[lastDigitizedImgIdx].startSampleIndex
+                              + m_mergedPages[lastDigitizedImgIdx].sampleCount - 1;
+        }
 
         if (targetPageIdx >= 0) {
-            int focusGlobalSample = -1;
-            if (lastDigitizedImgIdx >= 0 && m_mergedPages[lastDigitizedImgIdx].sampleCount > 0) {
-                focusGlobalSample = m_mergedPages[lastDigitizedImgIdx].startSampleIndex
-                                  + m_mergedPages[lastDigitizedImgIdx].sampleCount - 1;
-            }
             loadMergedPage(targetPageIdx, focusGlobalSample);
-        } else {
+        }else {
             m_currentOpenedFilePath = m_mergedPages.first().sourcePath;
             showPlaceholderImage();
             populateReadOnlyGroupList(totalMergedSamplesCount());
@@ -10160,17 +11029,20 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         pg.dpiY = m_imageDpiY;
         pg.points.clear();
         for (MarkerItem *m : m_markers) {
-            if (m) pg.points.append(m->pos());
+            if (m) pg.points.append(mapSceneToImage(m->pos()));
         }
         pg.sampleCount = m_samples.size();
         pg.scale = m_scale;
         pg.fitToWindow = m_fitToWindow;
+        pg.imgAdj = m_currentImgAdj;
         if (m_view) {
+
             pg.hScroll = m_view->horizontalScrollBar()->value();
             pg.vScroll = m_view->verticalScrollBar()->value();
         }
         recalculateMergedRanges();
     }
+
     void MainWindow::loadMergedPage(int pageIdx, int focusGlobalSampleIdx)
     {
         if (pageIdx < 0 || pageIdx >= m_mergedPages.size()) return;
@@ -10211,74 +11083,99 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         m_prevSchemeIdx = m_schemeCombo->currentIndex();
 
         clearMarkers();
-        for (const QPointF &pt : pg.points) {
-            addMarkerAt(pt);
+        int wingReq = expectedWingCount();
+        bool hasProb = currentSchemeHasProboscis();
+        int step = wingReq + (hasProb ? 2 : 0);
+        QPointF offset(m_markerOffsetX, m_markerOffsetY);
+
+        for (int i = 0; i < pg.points.size(); ++i) {
+            int sampleIdx = i / step;
+            int slotInSample = i % step;
+            while (m_samples.size() <= sampleIdx) {
+                SampleGroup newGrp;
+                ensureSampleSlots(newGrp);
+                m_samples.append(newGrp);
+            }
+
+            auto *marker = new MarkerItem(i + 1, m_markerRadius, m_markerFontSize, offset);
+            marker->setPos(pg.points[i]);
+            m_scene->addItem(marker);
+
+            if (slotInSample < wingReq) {
+                m_samples[sampleIdx].wingMarkers[slotInSample] = marker;
+            } else if (hasProb && (slotInSample - wingReq) < 2) {
+                m_samples[sampleIdx].probMarkers[slotInSample - wingReq] = marker;
+            }
         }
         clearUndoHistory();
+
+        if (!pg.imgAdj.isDefault()) {
+            applyImageAdjustments(pg.imgAdj, false);
+        }
         m_currentMergedPageIdx = pageIdx;
+
 
         recalculateMergedRanges();
         rebuildMarkerNumbers();
         updateGroupList();
 
         if (focusGlobalSampleIdx >= 0 && focusGlobalSampleIdx < m_groupList->count()) {
+
             m_groupList->setCurrentRow(focusGlobalSampleIdx);
             m_groupList->scrollToItem(m_groupList->item(focusGlobalSampleIdx));
 
             int localIdx = focusGlobalSampleIdx - m_mergedPages[pageIdx].startSampleIndex;
-            QPointF focusPt;
-            bool hasPt = false;
-            if (localIdx >= 0 && localIdx < m_samples.size()) {
-                const SampleGroup &grp = m_samples[localIdx];
-                int p6Slot = (grp.wingMarkers.size() == 3) ? 1 : (grp.wingMarkers.size() == 7) ? 4 : 5;
-                if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
-                    focusPt = grp.wingMarkers[p6Slot]->pos();
-                    hasPt = true;
-                } else {
-                    for (MarkerItem *m : grp.wingMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
-                    if (!hasPt) for (MarkerItem *m : grp.probMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+            if (!targetFit && targetScale > 0.0) {
+                m_fitToWindow = false;
+                m_scale = targetScale;
+                applyTransform();
+                updateZoomActions();
+
+                QPointF focusPt;
+                bool hasPt = false;
+                if (localIdx >= 0 && localIdx < m_samples.size()) {
+                    const SampleGroup &grp = m_samples[localIdx];
+                    int p6Slot = (grp.wingMarkers.size() == 3) ? 1 : (grp.wingMarkers.size() == 7) ? 4 : 5;
+                    if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
+                        focusPt = grp.wingMarkers[p6Slot]->pos();
+                        hasPt = true;
+                    } else {
+                        for (MarkerItem *m : grp.wingMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+                        if (!hasPt) for (MarkerItem *m : grp.probMarkers) if (m) { focusPt = m->pos(); hasPt = true; break; }
+                    }
+                }
+                if (hasPt) {
+                    centerOnClamped(focusPt);
+                    QTimer::singleShot(0, this, [this, focusPt]() {
+                        if (m_pixmapItem && m_view) centerOnClamped(focusPt);
+                        updateCanvasNavButtons();
+                    });
+                }
+            } else {
+                resetZoom();
+                if (localIdx >= 0 && localIdx < m_samples.size()) {
+                    QTimer::singleShot(0, this, [this, localIdx]() {
+                        if (m_pixmapItem && localIdx >= 0 && localIdx < m_samples.size()) {
+                            focusOnSample(localIdx);
+                            updateTopConsoleForSample(localIdx);
+                        }
+                        updateCanvasNavButtons();
+                    });
                 }
             }
-
-            if (!targetFit && targetScale > 0.0) {
-                m_fitToWindow = false;
-                m_scale = targetScale;
-                applyTransform();
-                updateZoomActions();
-            } else {
-                resetZoom();
-            }
-
-            if (hasPt) {
-                m_fitToWindow = false;
-                centerOnClamped(focusPt);
-                QTimer::singleShot(0, this, [this, focusPt]() {
-                    if (m_pixmapItem && m_view) centerOnClamped(focusPt);
-                    updateCanvasNavButtons();
-                });
-            }
         } else {
-            if (!targetFit && targetScale > 0.0) {
-                m_fitToWindow = false;
-                m_scale = targetScale;
-                applyTransform();
-                updateZoomActions();
-                QTimer::singleShot(0, this, [this, targetH, targetV]() {
-                    if (!m_view) return;
-                    m_view->horizontalScrollBar()->setValue(targetH);
-                    m_view->verticalScrollBar()->setValue(targetV);
-                    updateCanvasNavButtons();
-                });
-            } else {
-                resetZoom();
-            }
+            applyLoadedFileView(!targetFit && targetScale > 0.0, targetScale, targetH, targetV, m_mergedPages[pageIdx].startSampleIndex);
         }
+
+
 
         syncCurrentPageToMergedData();
 
         if (m_view) m_view->setFocus();
-        updateBottomConsoleContext();
-        updateTopConsoleForSample(focusGlobalSampleIdx >= 0 ? (focusGlobalSampleIdx - m_mergedPages[pageIdx].startSampleIndex) : -1);
+            updateBottomConsoleContext();
+            if (!m_isFileLoadSummaryActive) {
+                updateTopConsoleForSample(focusGlobalSampleIdx >= 0 ? (focusGlobalSampleIdx - m_mergedPages[pageIdx].startSampleIndex) : -1);
+            }
         updateCanvasNavButtons();
         QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
     }
@@ -10416,12 +11313,14 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         pg.dpiY = m_imageDpiY;
         pg.points.clear();
         for (MarkerItem *m : m_markers) {
-            if (m) pg.points.append(m->pos());
+            if (m) pg.points.append(mapSceneToImage(m->pos()));
         }
         pg.sampleCount = m_samples.size();
         pg.scale = m_scale;
         pg.fitToWindow = m_fitToWindow;
+        pg.imgAdj = m_currentImgAdj;
         if (m_view) {
+
             pg.hScroll = m_view->horizontalScrollBar()->value();
             pg.vScroll = m_view->verticalScrollBar()->value();
         }
@@ -10484,29 +11383,47 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         comboBlocker.unblock();
         m_prevSchemeIdx = m_schemeCombo->currentIndex();
         clearMarkers();
-        for (const QPointF &pt : pg.points) {
-        addMarkerAt(pt);
+        int wingReq = expectedWingCount();
+        bool hasProb = currentSchemeHasProboscis();
+        int step = wingReq + (hasProb ? 2 : 0);
+        QPointF offset(m_markerOffsetX, m_markerOffsetY);
+
+        for (int i = 0; i < pg.points.size(); ++i) {
+            int sampleIdx = i / step;
+            int slotInSample = i % step;
+            while (m_samples.size() <= sampleIdx) {
+                SampleGroup newGrp;
+                ensureSampleSlots(newGrp);
+                m_samples.append(newGrp);
+            }
+
+            auto *marker = new MarkerItem(i + 1, m_markerRadius, m_markerFontSize, offset);
+            marker->setPos(pg.points[i]);
+            m_scene->addItem(marker);
+
+            if (slotInSample < wingReq) {
+                m_samples[sampleIdx].wingMarkers[slotInSample] = marker;
+            } else if (hasProb && (slotInSample - wingReq) < 2) {
+                m_samples[sampleIdx].probMarkers[slotInSample - wingReq] = marker;
+            }
         }
         clearUndoHistory();
-        m_currentSeparateInnerIdx = pageIdx;
-        if (!targetFit && targetScale > 0.0) {
-        m_fitToWindow = false;
-        m_scale = targetScale;
-        applyTransform();
-        updateZoomActions();
 
-        QTimer::singleShot(0, this, [this, targetH, targetV]() {if (!m_view) return;
-        m_view->horizontalScrollBar()->setValue(targetH);
-        m_view->verticalScrollBar()->setValue(targetV);
-        });
-        } else {
-        resetZoom();
+        if (!pg.imgAdj.isDefault()) {
+            applyImageAdjustments(pg.imgAdj, false);
         }
+        m_currentSeparateInnerIdx = pageIdx;
+
         rebuildMarkerNumbers();
         updateGroupList();
+        applyLoadedFileView(!targetFit && targetScale > 0.0, targetScale, targetH, targetV, 0);
+
+
         if (m_view) m_view->setFocus();
-        updateBottomConsoleContext();
-        updateTopConsoleForSample(-1);
+               updateBottomConsoleContext();
+               if (!m_isFileLoadSummaryActive) {
+                   updateTopConsoleForSample(-1);
+               }
         updateCanvasNavButtons();
         QTimer::singleShot(0, this, [this]() { updateCanvasNavButtons(); });
         }
@@ -10585,7 +11502,18 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         pg.fitToWindow = po["fitToWindow"].toBool(true);
         pg.hScroll = po["hScroll"].toInt(0);
         pg.vScroll = po["vScroll"].toInt(0);
+        if (po.contains("imageAdjustments") && po["imageAdjustments"].isObject()) {
+            QJsonObject ao = po["imageAdjustments"].toObject();
+            pg.imgAdj.angleDeg   = ao["angleDeg"].toDouble(0.0);
+            pg.imgAdj.flipH      = ao["flipH"].toBool(false);
+            pg.imgAdj.flipV      = ao["flipV"].toBool(false);
+            pg.imgAdj.brightness = ao["brightness"].toInt(0);
+            pg.imgAdj.contrast   = ao["contrast"].toInt(0);
+            pg.imgAdj.saturation = ao["saturation"].toInt(0);
+            pg.imgAdj.hasCustom  = !pg.imgAdj.isDefault();
+        }
         for (const QJsonValue &mv : po["markers"].toArray()) {
+
         QJsonObject mo = mv.toObject();
         pg.points.append(QPointF(mo["x"].toDouble(), mo["y"].toDouble()));
         }
@@ -10623,21 +11551,23 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         loadImageFromPath(filePath);
         }
         if (idx >= 0 && idx < m_separateViewStates.size() && m_separateViewStates[idx].valid && m_pixmapItem && m_view) {
-        const SeparateViewState st = m_separateViewStates[idx];
-        QTimer::singleShot(0, this, [this, st]() {
-        if (!m_pixmapItem || !m_view) return;
-        if (!st.fitToWindow && st.scale > 0.0) {
-        m_fitToWindow = false;
-        m_scale = st.scale;
-        applyTransform();
-        updateZoomActions();
-        m_view->horizontalScrollBar()->setValue(st.hScroll);
-        m_view->verticalScrollBar()->setValue(st.vScroll);
-        } else {
-        resetZoom();
+            const SeparateViewState st = m_separateViewStates[idx];
+            QTimer::singleShot(0, this, [this, st]() {
+                if (!m_pixmapItem || !m_view) return;
+                if (!st.fitToWindow && st.scale > 0.0) {
+                    m_fitToWindow = false;
+                    m_scale = st.scale;
+                    applyTransform();
+                    updateZoomActions();
+                    m_view->horizontalScrollBar()->setValue(st.hScroll);
+                    m_view->verticalScrollBar()->setValue(st.vScroll);
+                } else {
+                    applyLoadedFileView(false, 1.0, 0, 0, 0);
+                }
+            });
         }
-        });
-        }
+
+
         if (m_view) m_view->setFocus();
         updateBottomConsoleContext();
         updateCanvasNavButtons();
@@ -10982,7 +11912,9 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         {
             m_currentFileDirty = dirty;
             if (dirty) {
+                m_isFileLoadSummaryActive = false;
                 updateAutosaveTimer();
+
             } else {
                 if (m_autosaveTimer) m_autosaveTimer->stop();
                 clearSessionLock();
@@ -11062,6 +11994,11 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                 UndoSampleState st;
                 st.lastWingBadgePos = grp.lastWingBadgePos;
                 st.hasLastWingPos = grp.hasLastWingPos;
+                st.imgAdj = grp.imgAdj;
+                st.autoConfidence = grp.autoConfidence;
+                st.needsManualReview = grp.needsManualReview;
+                st.lowConfidenceHint = grp.lowConfidenceHint;
+
 
                 st.wingPts.resize(grp.wingMarkers.size());
                 st.hasWingPt.resize(grp.wingMarkers.size(), false);
@@ -11127,6 +12064,11 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                 ensureSampleSlots(grp);
                 grp.lastWingBadgePos = st.lastWingBadgePos;
                 grp.hasLastWingPos = st.hasLastWingPos;
+                grp.imgAdj = st.imgAdj;
+                grp.autoConfidence = st.autoConfidence;
+                grp.needsManualReview = st.needsManualReview;
+                grp.lowConfidenceHint = st.lowConfidenceHint;
+
 
                 int wLim = qMin(grp.wingMarkers.size(), st.wingPts.size());
                 for (int i = 0; i < wLim; ++i) {
@@ -11182,7 +12124,6 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
 
             UndoSnapshot prev = m_undoStack.takeLast();
             restoreUndoSnapshot(prev);
-           // setTopConsoleText(QString("Действие отменено (шагов в истории: %1)").arg(m_undoStack.size()));
         }
 
         void MainWindow::redo()
@@ -11192,14 +12133,14 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
 
             UndoSnapshot current = captureUndoSnapshot();
             m_undoStack.append(current);
-            if (m_undoStack.size() > kMaxUndoSteps) {
-                m_undoStack.removeFirst();
+            if (m_redoStack.size() > kMaxUndoSteps) {
+                m_redoStack.removeFirst();
             }
 
             UndoSnapshot next = m_redoStack.takeLast();
             restoreUndoSnapshot(next);
-           // setTopConsoleText(QString("Действие возвращено (осталось для повтора: %1)").arg(m_redoStack.size()));
         }
+
 
         void MainWindow::clearUndoHistory()
         {
@@ -11421,20 +12362,30 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                 // 1. Расстановка меток
                 "<h2>2. Расстановка меток и схемы разметки</h2>"
                 "<p>Перед началом разметки выберите схему на панели инструментов (от 3 до 8 меток на крыло, с хоботком или без).</p>"
-                "<h3>Режимы работы</h3>"
+                "<h3>Режимы трассировки</h3>"
                 "<ul>"
-                "<li><b>Ручная разметка (клавиша 1):</b> клик <b>ЛКМ</b> устанавливает следующую недостающую метку образца. "
+                "<li><b>Ручная (клавиша 1):</b> клик <b>ЛКМ</b> устанавливает следующую недостающую метку образца. "
                 "Клик <b>ПКМ</b> по метке удаляет её. Зажатие <b>ЛКМ</b> на существующей метке позволяет перетащить её для точной подстройки.</li>"
-                "<li><b>Перемещение холста (клавиша 2):</b> перетаскивание изображения <b>ЛКМ</b> (также работает в любом режиме при удержании <b>Ctrl + ЛКМ</b>).</li>"
-                "<li><b>Авторасстановка по 2 точкам (клавиша 3):</b> доступна для схем на 7 и 8 меток. "
+                "<li><b>По двум точкам (клавиша 3):</b> доступна для схем на 7 и 8 меток. "
                 "Кликните левый опорный узел <b>P1</b>, затем правый узел <b>P2</b> — программа автоматически распознает жилки крыла (и кончик хоботка, если выбрана схема с хоботком) и расставит все точки.</li>"
+                "<li><b>Автоматическая (автопоиск на всём листе):</b> при выборе этого режима на панели инструментов появляются селектор <b>порога достоверности</b> и кнопка <b>«Начать трассировку»</b> (также доступно через <i>Режим → Автопоиск крыльев и хоботков на листе</i>). Программа сама находит все крылья и хоботки на скане и расставляет метки.</li>"
+                "<li><b>Перемещение холста (клавиша 2):</b> перетаскивание изображения <b>ЛКМ</b> (также работает в любом режиме при удержании <b>Ctrl + ЛКМ</b>).</li>"
                 "</ul>"
-                "<h3>Умное переключение и выделение</h3>"
+                "<h3>Контроль достоверности авторазметки</h3>"
                 "<ul>"
+                "<li><b>Высокая (≥ 90%):</b> строгий режим — расставляет метки только на крыльях, где попадание в узлы жилок подтверждено не менее чем на 90%.</li>"
+                "<li><b>Средняя (≥ 50%):</b> принимает крылья с достоверностью от 50%. Образцы с достоверностью ниже 90% подсвечиваются в боковой панели <b>янтарным цветом</b> и <b>исключаются из расчёта</b> до ручной проверки.</li>"
+                "<li><b>Низкая (все подряд):</b> размечает все найденные контуры без отсева, помечая сомнительные образцы для обязательной проверки.</li>"
+                "<li><b>Подтверждение образца:</b> достаточно слегка поправить любую метку сомнительного образца <b>ЛКМ</b>, чтобы снять предупреждение и включить его в расчёт.</li>"
+                "</ul>"
+                "<h3>Умное переключение, настройка изображения и выделение</h3>"
+                "<ul>"
+                "<li><b>Настройка изображения (Вид → Настройка изображения...):</b> позволяет поворачивать снимок (с шагом 0,1° или на ±90°), отражать по горизонтали/вертикали и регулировать яркость, контрастность и насыщенность. При включении пункта <i>Вид → Применять индивидуальные настройки образцов</i> параметры сохраняются отдельно для каждого крыла.</li>"
                 "<li>При наведении курсора на <b>неполный образец</b> в режиме авторасстановки программа временно переключается в ручной режим, позволяя докликать недостающие метки, а при выходе на пустое место снова возвращает авторасстановку (отключается в <i>Вид → Отключить переключение при выходе за пределы образца</i>).</li>"
                 "<li><b>Выделение рамкой:</b> удерживайте <b>Shift + ЛКМ</b> и обведите группу меток; нажмите <b>Delete</b> или <b>ПКМ</b> для удаления выделенных меток, <b>Esc</b> — для снятия выделения.</li>"
-                "<li><b>Боковая панель образцов:</b> клик по номеру образца центрирует его на экране. Красная подсветка номера означает неполный образец или выход индекса за допустимые границы.</li>"
+                "<li><b>Боковая панель образцов:</b> клик по номеру образца центрирует его на экране. <b>Красная</b> подсветка номера означает неполный образец или выход индекса за допустимые границы, <b>янтарная</b> — низкую достоверность авторазметки.</li>"
                 "</ul>",
+
 
                 // 2. Масштаб и DPI
                 "<h2>3. Масштаб, DPI и калибровка</h2>"
@@ -11460,7 +12411,7 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                 "<li><b>Ci (Кубитальный индекс):</b> отношение отрезков жилок <code>P5–P6 / P6–P7</code>.</li>"
                 "<li><b>DsA (Дискоидальное смещение, °):</b> угол отклонения точки <code>P8</code> относительно перпендикуляра к линии <code>P1–P2</code> через проекцию <code>P3</code>.</li>"
                 "<li><b>Hi (Гантельный индекс):</b> отношение отрезков <code>P5–P7 / P3–P4</code> (для схем на 8 меток).</li>"
-                "<li><b>Dh (Длина хоботка, мм):</b> расстояние <code>P9–P10</code> с учётом DPI.</li>"
+                "<li><b>Dh (Длина хоботка, мм):</b> длина осевой линии хоботка между точками <code>P9–P10</code> (с автоматическим учётом кривизны/изгиба хоботка по изображению) с переводом в миллиметры по DPI.</li>"
                 "</ul>"
                 "<h3>Вкладка «Результаты» (клавиша F5)</h3>"
                 "<ul>"
@@ -11923,6 +12874,8 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
             bool hasProb = currentSchemeHasProboscis();
 
             for (int s = 0; s < m_samples.size(); ++s) {
+
+
                 const SampleGroup &grp = m_samples[s];
                 int activeW = grp.activeWingCount();
                 if (activeW >= 2 && activeW < wingReq && grp.predictedWingPts.size() == wingReq) {
@@ -11987,33 +12940,19 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                         }
                     }
                 }
-
                 if (needProb) {
-                    QPointF p1 = grp.wingMarkers[0]->pos();
-                    QPointF p2 = grp.wingMarkers[1]->pos();
-                    QPointF v12 = p2 - p1;
-                    double len12 = std::hypot(v12.x(), v12.y());
-                    if (len12 >= 15.0) {
-                        double angleDeg = qRadiansToDegrees(std::atan2(v12.y(), v12.x()));
-                        double padLeft = len12 * 0.90;
-                        double padRight = len12 * 0.45;
-                        double padTop = len12 * 0.25;
-                        double padBottom = len12 * 1.85;
-                        int w = qRound(padLeft + len12 + padRight);
-                        int h = qRound(padTop + padBottom);
-                        QTransform localToScene;
-                        localToScene.translate(p1.x(), p1.y());
-                        localToScene.rotate(angleDeg);
-                        localToScene.translate(-padLeft, -padTop);
-                        bool inv = false;
-                        QTransform sceneToLocal = localToScene.inverted(&inv);
-                        QPointF probStart, probEnd;
-                        int probPx = 0;
-                        if (inv && findProboscisTips(localToScene, sceneToLocal, w, h, padTop, len12, probStart, probEnd, probPx)) {
-                            grp.predictedProbPts = { probStart, probEnd };
-                        }
+                    QVector<QPointF> all8 = grp.predictedWingPts;
+                    if (all8.size() < 8) {
+                        all8 = predictWingFromTwoAnchors(grp.wingMarkers[0]->pos(), grp.wingMarkers[1]->pos());
+                    }
+                    QPointF probStart, probEnd;
+                    int probPx = 0;
+                    if (all8.size() == 8 && detectSingleProboscisForWing(all8, probStart, probEnd, probPx)) {
+                        grp.predictedProbPts = { probStart, probEnd };
                     }
                 }
+
+
             }
 
             if (updatedAny && m_view && m_view->viewport()) {
@@ -12023,6 +12962,8 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                 }
             }
         }
+
+
         // ============================================================================
         // МОДУЛЬ НАСТРОЙКИ ИЗОБРАЖЕНИЯ И ИНДИВИДУАЛЬНЫХ НАСТРОЕК ОБРАЗЦОВ
         // ============================================================================
@@ -12061,10 +13002,16 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
         void MainWindow::resetImageAdjustments(bool resetSceneTransform)
         {
             m_currentImgAdj = SampleImageAdjustments();
+            m_lastRenderedColorAdj = SampleImageAdjustments();
+            m_previewSmallImage = QImage();
             m_activeSampleForImgAdj = -1;
+
+
             if (resetSceneTransform && m_pixmapItem && !m_originalImage.isNull()) {
+                m_pixmapItem->setScale(1.0);
                 m_pixmapItem->setTransform(QTransform());
                 m_pixmapItem->setPixmap(QPixmap::fromImage(m_originalImage));
+
                 m_cachedGrayImage = m_originalImage.convertToFormat(QImage::Format_Grayscale8);
                 m_scene->setSceneRect(m_pixmapItem->boundingRect());
             }
@@ -12155,47 +13102,89 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
                     m_view->verticalScrollBar()->setValue(m_view->verticalScrollBar()->value() + qRound(deltaScreen.y()));
                 }
             }
+            // 4. Применяем цветокоррекцию ТОЛЬКО если изменились яркость, контраст или насыщенность
+            //    (при вращении/отражении QPixmap не трогаем — поворот работает аппаратно за 0 мс!)
+            bool colorChanged = (m_currentImgAdj.brightness != m_lastRenderedColorAdj.brightness ||
+                                 m_currentImgAdj.contrast   != m_lastRenderedColorAdj.contrast ||
+                                 m_currentImgAdj.saturation != m_lastRenderedColorAdj.saturation);
 
-            // 4. Применяем цветокоррекцию (яркость, контраст, насыщенность) по m_originalImage
-            if (m_currentImgAdj.brightness == 0 && m_currentImgAdj.contrast == 0 && m_currentImgAdj.saturation == 0) {
-                m_pixmapItem->setPixmap(QPixmap::fromImage(m_originalImage));
-                m_cachedGrayImage = m_originalImage.convertToFormat(QImage::Format_Grayscale8);
-            } else {
-                QImage dst = m_originalImage.convertToFormat(QImage::Format_RGB32);
-                int w = dst.width();
-                int h = dst.height();
+            if (colorChanged || (!m_isDraggingImgAdjSlider && m_pixmapItem->pixmap().width() != m_originalImage.width())) {
+                if (m_currentImgAdj.brightness == 0 && m_currentImgAdj.contrast == 0 && m_currentImgAdj.saturation == 0) {
+                    m_pixmapItem->setScale(1.0);
+                    m_pixmapItem->setPixmap(QPixmap::fromImage(m_originalImage));
+                    if (!m_isDraggingImgAdjSlider) {
+                        m_cachedGrayImage = m_originalImage.convertToFormat(QImage::Format_Grayscale8);
+                    }
+                } else {
+                    // Во время перетаскивания ползунка используем уменьшенное в 2 раза превью (в 4 раза меньше пикселей — 0 задержек!)
+                    bool useFastPreview = m_isDraggingImgAdjSlider && (m_originalImage.width() > 1200 || m_originalImage.height() > 1200);
+                    if (useFastPreview && m_previewSmallImage.isNull()) {
+                        m_previewSmallImage = m_originalImage.scaled(
+                            m_originalImage.width() / 2,
+                            m_originalImage.height() / 2,
+                            Qt::IgnoreAspectRatio,
+                            Qt::FastTransformation
+                        ).convertToFormat(QImage::Format_RGB32);
+                    }
 
-                uchar lut[256];
-                double brightShift = m_currentImgAdj.brightness * 2.55;
-                double cVal = m_currentImgAdj.contrast * 2.55;
-                double factor = (259.0 * (cVal + 255.0)) / (255.0 * (259.0 - cVal));
-                for (int i = 0; i < 256; ++i) {
-                    double v = factor * (i - 128.0) + 128.0 + brightShift;
-                    lut[i] = static_cast<uchar>(qBound(0, qRound(v), 255));
-                }
+                    QImage dst = useFastPreview
+                            ? m_previewSmallImage.copy()
+                            : m_originalImage.convertToFormat(QImage::Format_RGB32);
+                    int w = dst.width();
+                    int h = dst.height();
 
-                double satMult = 1.0 + (m_currentImgAdj.saturation / 100.0);
-                bool changeSat = (m_currentImgAdj.saturation != 0);
 
-                for (int y = 0; y < h; ++y) {
-                    QRgb *line = reinterpret_cast<QRgb *>(dst.scanLine(y));
-                    for (int x = 0; x < w; ++x) {
-                        QRgb px = line[x];
-                        int r = lut[qRed(px)];
-                        int g = lut[qGreen(px)];
-                        int b = lut[qBlue(px)];
-                        if (changeSat) {
-                            double lum = 0.299 * r + 0.587 * g + 0.114 * b;
-                            r = qBound(0, qRound(lum + (r - lum) * satMult), 255);
-                            g = qBound(0, qRound(lum + (g - lum) * satMult), 255);
-                            b = qBound(0, qRound(lum + (b - lum) * satMult), 255);
+                    uchar lut[256];
+                    double brightShift = m_currentImgAdj.brightness * 2.55;
+                    double cVal = m_currentImgAdj.contrast * 2.55;
+                    double factor = (259.0 * (cVal + 255.0)) / (255.0 * (259.0 - cVal));
+                    for (int i = 0; i < 256; ++i) {
+                        double v = factor * (i - 128.0) + 128.0 + brightShift;
+                        lut[i] = static_cast<uchar>(qBound(0, qRound(v), 255));
+                    }
+
+                    bool changeSat = (m_currentImgAdj.saturation != 0);
+                    int satFix = qRound((1.0 + m_currentImgAdj.saturation / 100.0) * 256.0);
+
+                    if (!changeSat) {
+                        // Быстрый проход только по таблице LUT (без вычисления насыщенности)
+                        for (int y = 0; y < h; ++y) {
+                            QRgb *line = reinterpret_cast<QRgb *>(dst.scanLine(y));
+                            for (int x = 0; x < w; ++x) {
+                                QRgb px = line[x];
+                                line[x] = qRgb(lut[qRed(px)], lut[qGreen(px)], lut[qBlue(px)]);
+                            }
                         }
-                        line[x] = qRgb(r, g, b);
+                    } else {
+                        // Целочисленный расчёт насыщенности (в 4 раза быстрее double + qRound)
+                        for (int y = 0; y < h; ++y) {
+                            QRgb *line = reinterpret_cast<QRgb *>(dst.scanLine(y));
+                            for (int x = 0; x < w; ++x) {
+                                QRgb px = line[x];
+                                int r = lut[qRed(px)];
+                                int g = lut[qGreen(px)];
+                                int b = lut[qBlue(px)];
+                                int lum = (77 * r + 150 * g + 29 * b) >> 8;
+                                r = qBound(0, lum + (((r - lum) * satFix) >> 8), 255);
+                                g = qBound(0, lum + (((g - lum) * satFix) >> 8), 255);
+                                b = qBound(0, lum + (((b - lum) * satFix) >> 8), 255);
+                                line[x] = qRgb(r, g, b);
+                            }
+                        }
+                    }
+
+                    m_pixmapItem->setScale(useFastPreview ? 2.0 : 1.0);
+                    m_pixmapItem->setPixmap(QPixmap::fromImage(dst));
+                    // Тяжёлую конвертацию в Grayscale8 откладываем до отпускания ползунка
+                    if (!m_isDraggingImgAdjSlider) {
+                        m_cachedGrayImage = dst.convertToFormat(QImage::Format_Grayscale8);
                     }
                 }
-                m_pixmapItem->setPixmap(QPixmap::fromImage(dst));
-                m_cachedGrayImage = dst.convertToFormat(QImage::Format_Grayscale8);
+                m_lastRenderedColorAdj = m_currentImgAdj;
             }
+
+
+
 
             // 5. Записываем настройки в активный образец, если включён режим индивидуальных настроек
             if (recordToActiveSample && m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
@@ -12381,42 +13370,2895 @@ void MainWindow::handleSelectedFiles(const QStringList &filePaths)
             next.flipV = checked;
             applyImageAdjustments(next, true);
             });
-            connect(angleSlider, &QSlider::valueChanged, m_imageAdjustDialog, [this](int val) {
-            if (m_updatingImgAdjUi) return;
-            SampleImageAdjustments next = m_currentImgAdj;
-            next.angleDeg = val / 10.0;
-            applyImageAdjustments(next, true);
+            connect(angleSlider, &QSlider::sliderPressed, m_imageAdjustDialog, [this]() {
+                m_isDraggingImgAdjSlider = true;
             });
+            connect(angleSlider, &QSlider::sliderReleased, m_imageAdjustDialog, [this]() {
+                m_isDraggingImgAdjSlider = false;
+                if (m_imgAdjDebounceTimer && m_imgAdjDebounceTimer->isActive()) {
+                    m_imgAdjDebounceTimer->stop();
+                }
+                applyImageAdjustments(m_pendingImgAdj, true);
+            });
+            connect(angleSlider, &QSlider::valueChanged, m_imageAdjustDialog, [this, angleSpin](int val) {
+                if (m_updatingImgAdjUi) return;
+                double deg = val / 10.0;
+                if (angleSpin) {
+                    QSignalBlocker b(angleSpin);
+                    angleSpin->setValue(deg);
+                }
+                if (!m_imgAdjDebounceTimer || !m_imgAdjDebounceTimer->isActive()) {
+                    m_pendingImgAdj = m_currentImgAdj;
+                }
+                m_pendingImgAdj.angleDeg = deg;
+                if (m_isDraggingImgAdjSlider) {
+                    if (m_imgAdjDebounceTimer) m_imgAdjDebounceTimer->start();
+                } else {
+                    applyImageAdjustments(m_pendingImgAdj, true);
+                }
+            });
+
             connect(angleSpin, &QDoubleSpinBox::valueChanged, m_imageAdjustDialog, [this](double val) {
             if (m_updatingImgAdjUi) return;
             SampleImageAdjustments next = m_currentImgAdj;
             next.angleDeg = val;
             applyImageAdjustments(next, true);
             });
-            connect(brSlider, &QSlider::valueChanged, m_imageAdjustDialog, [this](int val) {
-            if (m_updatingImgAdjUi) return;
-            SampleImageAdjustments next = m_currentImgAdj;
-            next.brightness = val;
-            applyImageAdjustments(next, true);
-            });
-            connect(ctSlider, &QSlider::valueChanged, m_imageAdjustDialog, [this](int val) {
-            if (m_updatingImgAdjUi) return;
-            SampleImageAdjustments next = m_currentImgAdj;
-            next.contrast = val;
-            applyImageAdjustments(next, true);
-            });
-            connect(satSlider, &QSlider::valueChanged, m_imageAdjustDialog, [this](int val) {
-            if (m_updatingImgAdjUi) return;
-            SampleImageAdjustments next = m_currentImgAdj;
-            next.saturation = val;
-            applyImageAdjustments(next, true);
-            });
+            if (!m_imgAdjDebounceTimer) {
+                m_imgAdjDebounceTimer = new QTimer(this);
+                m_imgAdjDebounceTimer->setSingleShot(true);
+                m_imgAdjDebounceTimer->setInterval(20);
+                connect(m_imgAdjDebounceTimer, &QTimer::timeout, this, [this]() {
+                    applyImageAdjustments(m_pendingImgAdj, true);
+                });
+            }
+
+            auto bindColorSlider = [&](QSlider *sl, QLabel *valLbl, int SampleImageAdjustments::*member) {
+                connect(sl, &QSlider::sliderPressed, m_imageAdjustDialog, [this]() {
+                    m_isDraggingImgAdjSlider = true;
+                });
+                connect(sl, &QSlider::sliderReleased, m_imageAdjustDialog, [this]() {
+                    m_isDraggingImgAdjSlider = false;
+                    if (m_imgAdjDebounceTimer && m_imgAdjDebounceTimer->isActive()) {
+                        m_imgAdjDebounceTimer->stop();
+                    }
+                    applyImageAdjustments(m_pendingImgAdj, true);
+                });
+                connect(sl, &QSlider::valueChanged, m_imageAdjustDialog, [this, valLbl, member](int val) {
+                    if (m_updatingImgAdjUi) return;
+                    if (valLbl) valLbl->setText(QString::number(val));
+                    if (!m_imgAdjDebounceTimer || !m_imgAdjDebounceTimer->isActive()) {
+                        m_pendingImgAdj = m_currentImgAdj;
+                    }
+                    m_pendingImgAdj.*member = val;
+                    if (m_isDraggingImgAdjSlider) {
+                        if (m_imgAdjDebounceTimer) m_imgAdjDebounceTimer->start();
+                    } else {
+                        applyImageAdjustments(m_pendingImgAdj, true);
+                    }
+                });
+            };
+
+            auto *brValLbl  = m_imageAdjustDialog->findChild<QLabel *>("adjBrightVal");
+            auto *ctValLbl  = m_imageAdjustDialog->findChild<QLabel *>("adjContrastVal");
+            auto *satValLbl = m_imageAdjustDialog->findChild<QLabel *>("adjSatVal");
+
+            bindColorSlider(brSlider,  brValLbl,  &SampleImageAdjustments::brightness);
+            bindColorSlider(ctSlider,  ctValLbl,  &SampleImageAdjustments::contrast);
+            bindColorSlider(satSlider, satValLbl, &SampleImageAdjustments::saturation);
+
             connect(resetBtn, &QPushButton::clicked, m_imageAdjustDialog, [this]() {
-                            SampleImageAdjustments def;
-                            applyImageAdjustments(def, true);
-                        });
+                SampleImageAdjustments def;
+                applyImageAdjustments(def, true);
+            });
             connect(closeBtn, &QPushButton::clicked, m_imageAdjustDialog, &QDialog::hide);
             syncImageAdjustDialogControls();
             m_imageAdjustDialog->show();
             m_imageAdjustDialog->raise();
             }
+
+////////////////////////////////// отладочный модуль ///////////////////////////////////////////////////////////////////////////
+
+                double MainWindow::evaluateWingPlacementConfidence(const QImage &srcRgb,
+                                                                   const QVector<QPointF> &ptsOrig,
+                                                                   QVector<int> &outWeakSlots) const
+                {
+                    outWeakSlots.clear();
+                    if (srcRgb.isNull() || ptsOrig.size() < 8) return 0.0;
+
+                    int imgW = srcRgb.width();
+                    int imgH = srcRgb.height();
+                    QPointF v12 = ptsOrig[1] - ptsOrig[0];
+                    double len12 = std::hypot(v12.x(), v12.y());
+                    if (len12 < 30.0) return 0.0;
+
+                    // 1. Оцениваем локальный уровень плёнки по центру радиальной и 2-й кубитальной ячеек
+                    auto sampleRed = [&](double wx, double wy) -> double {
+                        int x = qBound(0, qRound(wx), imgW - 1);
+                        int y = qBound(0, qRound(wy), imgH - 1);
+                        return static_cast<double>(qRed(srcRgb.pixel(x, y)));
+                    };
+
+                    // Минимальный R в окрестности 2.5 px вокруг точки (учитываем субпиксельную толщину жилки)
+                    auto minRedAround = [&](const QPointF &pt, int rad) -> double {
+                        int cx = qRound(pt.x());
+                        int cy = qRound(pt.y());
+                        double minR = 255.0;
+                        for (int dy = -rad; dy <= rad; ++dy) {
+                            int y = cy + dy;
+                            if (y < 0 || y >= imgH) continue;
+                            const QRgb *line = reinterpret_cast<const QRgb *>(srcRgb.constScanLine(y));
+                            for (int dx = -rad; dx <= rad; ++dx) {
+                                int x = cx + dx;
+                                if (x < 0 || x >= imgW) continue;
+                                double r = static_cast<double>(qRed(line[x]));
+                                if (r < minR) minR = r;
+                            }
+                        }
+                        return minR;
+                    };
+
+                    // Локальная яркость чистой плёнки в окне 36x36 px (85-й перцентиль R)
+                    auto localFilmAround = [&](const QPointF &pt) -> double {
+                        int cx = qRound(pt.x());
+                        int cy = qRound(pt.y());
+                        int r = qBound(14, qRound(len12 * 0.09), 30);
+                        std::vector<double> vals;
+                        vals.reserve((r + 1) * (r + 1));
+                        for (int dy = -r; dy <= r; dy += 2) {
+                            int y = cy + dy;
+                            if (y < 0 || y >= imgH) continue;
+                            const QRgb *line = reinterpret_cast<const QRgb *>(srcRgb.constScanLine(y));
+                            for (int dx = -r; dx <= r; dx += 2) {
+                                int x = cx + dx;
+                                if (x >= 0 && x < imgW) vals.push_back(static_cast<double>(qRed(line[x])));
+                            }
+                        }
+                        if (vals.empty()) return 245.0;
+                        std::sort(vals.begin(), vals.end());
+                        return std::max(10.0, vals[qBound<size_t>(0, (vals.size() * 85) / 100, vals.size() - 1)]);
+                    };
+
+                    // Критерий 1 (вес 45%): Попадание каждого из 8 узлов на реальную жилку (контраст R относительно плёнки)
+                    double nodeHitSum = 0.0;
+                    for (int k = 0; k < 8; ++k) {
+                        double filmR = localFilmAround(ptsOrig[k]);
+                        double veinR = minRedAround(ptsOrig[k], 2);
+                        double relDrop = std::max(0.0, 1.0 - (veinR / filmR));
+
+                        // Если узел попал на жилку — падение R относительно плёнки >= 6% (на тёмных >= 25%)
+                        double hitScore = qBound(0.0, (relDrop - 0.025) / 0.065, 1.0);
+                        nodeHitSum += hitScore;
+                        if (hitScore < 0.55) {
+                            outWeakSlots.append(k);
+                        }
+                    }
+                    double nodeHitRatio = nodeHitSum / 8.0;
+
+                    // Критерий 2 (вес 30%): Прохождение продольных магистралей (P1-P4-P3-P2 и P5-P6-P7) по жилкам
+                    static const int mainSegs[5][2] = { {0, 3}, {3, 2}, {2, 1}, {4, 5}, {5, 6} };
+                    double edgeHitSum = 0.0;
+                    for (int e = 0; e < 5; ++e) {
+                        QPointF a = ptsOrig[mainSegs[e][0]];
+                        QPointF b = ptsOrig[mainSegs[e][1]];
+                        int hits = 0;
+                        const int samples = 7;
+                        for (int s = 1; s <= samples; ++s) {
+                            double t = double(s) / (samples + 1);
+                            QPointF p = a + (b - a) * t;
+                            double filmR = localFilmAround(p);
+                            double vR = minRedAround(p, 2);
+                            if ((1.0 - vR / filmR) >= 0.04) hits++;
+                        }
+                        edgeHitSum += double(hits) / samples;
+                    }
+                    double edgeHitRatio = edgeHitSum / 5.0;
+
+                    // Критерий 3 (вес 15%): Полости ячеек R и 2Cu должны быть светлее, чем узлы по их углам
+                    QPointF cRad = (ptsOrig[0] + ptsOrig[1] + ptsOrig[2] + ptsOrig[3]) * 0.25;
+                    QPointF cCub = (ptsOrig[3] + ptsOrig[2] + ptsOrig[4] + ptsOrig[5]) * 0.25;
+                    double radHollow = qBound(0.0, (sampleRed(cRad.x(), cRad.y()) - minRedAround(ptsOrig[2], 2)) / 14.0, 1.0);
+                    double cubHollow = qBound(0.0, (sampleRed(cCub.x(), cCub.y()) - minRedAround(ptsOrig[4], 2)) / 12.0, 1.0);
+                    double hollowScore = 0.5 * (radHollow + cubHollow);
+
+                    // Критерий 4 (вес 10%): Анатомическая адекватность пропорций (Ci, Hi, отсутствие перехлёста)
+                    double d56 = std::hypot(ptsOrig[5].x() - ptsOrig[4].x(), ptsOrig[5].y() - ptsOrig[4].y());
+                    double d67 = std::hypot(ptsOrig[6].x() - ptsOrig[5].x(), ptsOrig[6].y() - ptsOrig[5].y());
+                    double d34 = std::hypot(ptsOrig[3].x() - ptsOrig[2].x(), ptsOrig[3].y() - ptsOrig[2].y());
+                    double d57 = std::hypot(ptsOrig[6].x() - ptsOrig[4].x(), ptsOrig[6].y() - ptsOrig[4].y());
+                    double ci = (d67 > 1e-4) ? (d56 / d67) : 0.0;
+                    double hi = (d34 > 1e-4) ? (d57 / d34) : 0.0;
+                    bool geomOk = (ci >= 0.85 && ci <= 8.5 && hi >= 0.58 && hi <= 1.48);
+                    double geomScore = geomOk ? 1.0 : 0.0;
+
+                    double confidence = 0.45 * nodeHitRatio + 0.30 * edgeHitRatio + 0.15 * hollowScore + 0.10 * geomScore;
+                    return qBound(0.0, confidence, 1.0);
+                }
+
+
+
+
+                namespace {
+
+                inline int clampCoord(int v, int lo, int hi) {
+                    return (v < lo) ? lo : ((v > hi) ? hi : v);
+                }
+
+                void boxBlurChannel(std::vector<uint8_t> &ch, int w, int h, int r, int passes = 2) {
+                    if (r <= 0 || w <= 0 || h <= 0) return;
+                    std::vector<uint8_t> tmp(ch.size());
+                    int win = 2 * r + 1;
+                    for (int p = 0; p < passes; ++p) {
+                        for (int y = 0; y < h; ++y) {
+                            int sum = 0;
+                            const uint8_t *row = ch.data() + size_t(y) * w;
+                            uint8_t *dstRow = tmp.data() + size_t(y) * w;
+                            for (int x = -r; x <= r; ++x) {
+                                sum += row[clampCoord(x, 0, w - 1)];
+                            }
+                            for (int x = 0; x < w; ++x) {
+                                dstRow[x] = static_cast<uint8_t>(sum / win);
+                                sum += row[clampCoord(x + r + 1, 0, w - 1)] - row[clampCoord(x - r, 0, w - 1)];
+                            }
+                        }
+                        for (int x = 0; x < w; ++x) {
+                            int sum = 0;
+                            for (int y = -r; y <= r; ++y) {
+                                sum += tmp[size_t(clampCoord(y, 0, h - 1)) * w + x];
+                            }
+                            for (int y = 0; y < h; ++y) {
+                                ch[size_t(y) * w + x] = static_cast<uint8_t>(sum / win);
+                                sum += tmp[size_t(clampCoord(y + r + 1, 0, h - 1)) * w + x]
+                                     - tmp[size_t(clampCoord(y - r, 0, h - 1)) * w + x];
+                            }
+                        }
+                    }
+                }
+
+                double computeLaplacianSharpness(const QImage &gray8) {
+                    int w = gray8.width();
+                    int h = gray8.height();
+                    if (w < 4 || h < 4) return 0.0;
+                    double sum = 0.0, sum2 = 0.0;
+                    int n = 0;
+                    for (int y = 1; y < h - 1; ++y) {
+                        const uchar *prev = gray8.constScanLine(y - 1);
+                        const uchar *curr = gray8.constScanLine(y);
+                        const uchar *next = gray8.constScanLine(y + 1);
+                        for (int x = 1; x < w - 1; ++x) {
+                            int lap = 4 * int(curr[x]) - int(curr[x - 1]) - int(curr[x + 1]) - int(prev[x]) - int(next[x]);
+                            sum += lap;
+                            sum2 += double(lap) * lap;
+                            ++n;
+                        }
+                    }
+                    if (n == 0) return 0.0;
+                    double mean = sum / n;
+                    return (sum2 / n) - (mean * mean);
+                }
+
+                } // namespace
+
+                // =============================================================================
+                // ЭТАП 1: Нарезка общего скана на отдельные крылья
+                // =============================================================================
+                QVector<QRect> MainWindow::detectWingCropsFromSheet(const QImage &srcRgb) const
+                {
+                    QVector<QRect> finalWingBoxes;
+                    if (srcRgb.isNull()) return finalWingBoxes;
+
+                    int w = srcRgb.width();
+                    int h = srcRgb.height();
+                    if (w < 60 || h < 60) return finalWingBoxes;
+
+                    std::vector<double> warmMap(w * h, 0.0);
+                    std::vector<double> integral((w + 1) * (h + 1), 0.0);
+                    std::vector<double> warmSamples;
+                    warmSamples.reserve((w / 4) * (h / 4));
+
+                    for (int y = 0; y < h; ++y) {
+                        const QRgb *line = reinterpret_cast<const QRgb *>(srcRgb.constScanLine(y));
+                        double rowSum = 0.0;
+                        for (int x = 0; x < w; ++x) {
+                            QRgb px = line[x];
+                            double warm = std::max(0.0, 0.5 * (qRed(px) + qGreen(px)) - qBlue(px));
+                            warmMap[y * w + x] = warm;
+                            rowSum += warm;
+                            integral[(y + 1) * (w + 1) + (x + 1)] = integral[y * (w + 1) + (x + 1)] + rowSum;
+                            if ((x & 3) == 0 && (y & 3) == 0) {
+                                warmSamples.push_back(warm);
+                            }
+                        }
+                    }
+
+                    double bgWarm   = 2.0;
+                    double highWarm = 30.0;
+                    if (!warmSamples.empty()) {
+                        std::sort(warmSamples.begin(), warmSamples.end());
+                        bgWarm   = warmSamples[qBound<size_t>(0, (warmSamples.size() * 75) / 100, warmSamples.size() - 1)];
+                        highWarm = warmSamples[qBound<size_t>(0, (warmSamples.size() * 99) / 100, warmSamples.size() - 1)];
+                    }
+
+                    auto boxMeanWarm = [&](int cx, int cy, int r) -> double {
+                        int x1 = std::max(0, cx - r), x2 = std::min(w - 1, cx + r);
+                        int y1 = std::max(0, cy - r), y2 = std::min(h - 1, cy + r);
+                        double area = double((x2 - x1 + 1) * (y2 - y1 + 1));
+                        double sum = integral[(y2 + 1) * (w + 1) + (x2 + 1)]
+                                   - integral[y1 * (w + 1) + (x2 + 1)]
+                                   - integral[(y2 + 1) * (w + 1) + x1]
+                                   + integral[y1 * (w + 1) + x1];
+                        return sum / area;
+                    };
+
+                    double warmSpan = std::max(6.0, highWarm - bgWarm);
+                    double warmThresh = std::max(1.0, warmSpan * 0.07);
+                    int bgWinR = qBound(18, std::min(w, h) / 45, 45);
+
+                    std::vector<uint8_t> rawMask(w * h, 0);
+                    for (int y = 2; y < h - 2; ++y) {
+                        for (int x = 2; x < w - 2; ++x) {
+                            double locBgWarm = std::min(bgWarm + 4.0, boxMeanWarm(x, y, bgWinR));
+                            if ((warmMap[y * w + x] - locBgWarm) >= warmThresh) {
+                                rawMask[y * w + x] = 1;
+                            }
+                        }
+                    }
+
+                    std::vector<uint8_t> cleanMask(w * h, 0);
+                    for (int y = 1; y < h - 1; ++y) {
+                        for (int x = 1; x < w - 1; ++x) {
+                            if (!rawMask[y * w + x]) continue;
+                            int nb = rawMask[(y - 1) * w + (x - 1)] + rawMask[(y - 1) * w + x] + rawMask[(y - 1) * w + (x + 1)] +
+                                     rawMask[y * w + (x - 1)]                                   + rawMask[y * w + (x + 1)] +
+                                     rawMask[(y + 1) * w + (x - 1)] + rawMask[(y + 1) * w + x] + rawMask[(y + 1) * w + (x + 1)];
+                            if (nb >= 3) cleanMask[y * w + x] = 1;
+                        }
+                    }
+
+                    std::vector<uint8_t> closedMask(w * h, 0);
+                    const int closeR = 4;
+                    for (int y = closeR; y < h - closeR; ++y) {
+                        for (int x = closeR; x < w - closeR; ++x) {
+                            if (!cleanMask[y * w + x]) continue;
+                            for (int dy = -closeR; dy <= closeR; ++dy) {
+                                for (int dx = -closeR; dx <= closeR; ++dx) {
+                                    if (dx * dx + dy * dy <= closeR * closeR + 2) {
+                                        closedMask[(y + dy) * w + (x + dx)] = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    struct WingBlob {
+                        QRect bbox;
+                        double area = 0.0;
+                        double length = 0.0;
+                        double width = 0.0;
+                        double aspect = 0.0;
+                        double fill = 0.0;
+                    };
+                    QVector<WingBlob> blobs;
+
+                    std::vector<uint8_t> vis(w * h, 0);
+                    std::vector<int> stack;
+                    const int dx8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+                    const int dy8[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+
+                    for (int y = 2; y < h - 2; ++y) {
+                        for (int x = 2; x < w - 2; ++x) {
+                            int sIdx = y * w + x;
+                            if (!closedMask[sIdx] || vis[sIdx]) continue;
+
+                            std::vector<int> pixels;
+                            stack.clear();
+                            stack.push_back(sIdx);
+                            vis[sIdx] = 1;
+                            int minX = x, maxX = x, minY = y, maxY = y;
+
+                            while (!stack.empty()) {
+                                int cur = stack.back();
+                                stack.pop_back();
+                                pixels.push_back(cur);
+                                int cx = cur % w, cy = cur / w;
+                                minX = std::min(minX, cx); maxX = std::max(maxX, cx);
+                                minY = std::min(minY, cy); maxY = std::max(maxY, cy);
+
+                                for (int d = 0; d < 8; ++d) {
+                                    int nx = cx + dx8[d], ny = cy + dy8[d];
+                                    if (nx >= 1 && nx < w - 1 && ny >= 1 && ny < h - 1) {
+                                        int nIdx = ny * w + nx;
+                                        if (closedMask[nIdx] && !vis[nIdx]) {
+                                            vis[nIdx] = 1;
+                                            stack.push_back(nIdx);
+                                        }
+                                    }
+                                }
+                            }
+
+                            int bw = maxX - minX + 1;
+                            int bh = maxY - minY + 1;
+                            if (pixels.size() < 1200 || std::max(bw, bh) < 90) continue;
+                            if (minX <= 3 || minY <= 3 || maxX >= w - 4 || maxY >= h - 4) continue;
+
+                            double m00 = pixels.size(), m10 = 0.0, m01 = 0.0;
+                            for (int idx : pixels) { m10 += (idx % w); m01 += (idx / w); }
+                            double cx = m10 / m00, cy = m01 / m00;
+
+                            double mu20 = 0.0, mu02 = 0.0, mu11 = 0.0;
+                            for (int idx : pixels) {
+                                double dx = (idx % w) - cx, dy = (idx / w) - cy;
+                                mu20 += dx * dx; mu02 += dy * dy; mu11 += dx * dy;
+                            }
+                            double theta = 0.5 * std::atan2(2.0 * mu11, mu20 - mu02);
+                            double ux = std::cos(theta), uy = std::sin(theta);
+                            double vx = -uy, vy = ux;
+
+                            double minU = 1e18, maxU = -1e18, minV = 1e18, maxV = -1e18;
+                            for (int idx : pixels) {
+                                double dx = (idx % w) - cx, dy = (idx / w) - cy;
+                                double pu = dx * ux + dy * uy, pv = dx * vx + dy * vy;
+                                minU = std::min(minU, pu); maxU = std::max(maxU, pu);
+                                minV = std::min(minV, pv); maxV = std::max(maxV, pv);
+                            }
+                            double len = maxU - minU;
+                            double wid = std::max(1.0, maxV - minV);
+                            double asp = len / wid;
+                            double fill = m00 / (len * wid);
+
+                            if (asp < 0.65 || asp > 4.80 || fill < 0.20 || fill > 0.92) continue;
+
+                            WingBlob wb;
+                            wb.bbox   = QRect(minX, minY, bw, bh);
+                            wb.area   = len * wid;
+                            wb.length = len;
+                            wb.width  = wid;
+                            wb.aspect = asp;
+                            wb.fill   = fill;
+                            blobs.append(wb);
+                        }
+                    }
+
+                    if (blobs.isEmpty()) return finalWingBoxes;
+
+                    std::vector<double> boxAreas, widths;
+                    boxAreas.reserve(blobs.size());
+                    widths.reserve(blobs.size());
+                    for (const auto &b : blobs) {
+                        boxAreas.push_back(b.area);
+                        widths.push_back(b.width);
+                    }
+                    std::sort(boxAreas.begin(), boxAreas.end());
+                    std::sort(widths.begin(), widths.end());
+
+                    double refBoxArea    = boxAreas[qBound<size_t>(0, (boxAreas.size() * 80) / 100, boxAreas.size() - 1)];
+                    double refWidth      = widths[qBound<size_t>(0, (widths.size() * 80) / 100, widths.size() - 1)];
+                    double minBoxArea    = refBoxArea * 0.50;
+                    double maxSingleArea = refBoxArea * 1.36;
+                    double maxDoubleArea = refBoxArea * 4.20;
+                    double minWidth      = refWidth   * 0.60;
+
+                    for (const auto &b : blobs) {
+                        if (b.area < minBoxArea || b.area > maxDoubleArea || b.width < minWidth) continue;
+
+                        if (b.area > maxSingleArea) {
+                            if (b.bbox.height() >= b.bbox.width() * 0.55) {
+                                int midY = b.bbox.top() + b.bbox.height() / 2;
+                                finalWingBoxes.append(QRect(b.bbox.left(), b.bbox.top(), b.bbox.width(), midY - b.bbox.top()));
+                                finalWingBoxes.append(QRect(b.bbox.left(), midY, b.bbox.width(), b.bbox.bottom() - midY + 1));
+                            } else {
+                                int midX = b.bbox.left() + b.bbox.width() / 2;
+                                finalWingBoxes.append(QRect(b.bbox.left(), b.bbox.top(), midX - b.bbox.left(), b.bbox.height()));
+                                finalWingBoxes.append(QRect(midX, b.bbox.top(), b.bbox.right() - midX + 1, b.bbox.height()));
+                            }
+                        } else {
+                            finalWingBoxes.append(b.bbox);
+                        }
+                    }
+
+                    return finalWingBoxes;
+                }
+
+                // =============================================================================
+                // ЭТАП 2: Нормализация освещения (flattenIllumination) + автоповорот по PCA
+                // =============================================================================
+                MainWindow::NormalizedWingCrop MainWindow::normalizeAndAlignWingCrop(const QImage &srcRgb, const QRect &wingRect) const
+                {
+                    NormalizedWingCrop out;
+                    if (srcRgb.isNull() || wingRect.width() < 50 || wingRect.height() < 30) return out;
+
+                    const int pad = 8;
+                    QRect roi = wingRect.adjusted(-pad, -pad, pad, pad).intersected(srcRgb.rect());
+                    int w = roi.width();
+                    int h = roi.height();
+                    if (w < 50 || h < 30) return out;
+
+                    QImage patch = srcRgb.copy(roi).convertToFormat(QImage::Format_RGB32);
+
+                    // 1. Выравнивание освещённости (деление на 2-проходный размытый фон по каждому каналу RGB)
+                    int blurR = qBound(16, std::min(w, h) / 7, 45);
+                    std::vector<uint8_t> chR(w * h), chG(w * h), chB(w * h);
+                    for (int y = 0; y < h; ++y) {
+                        const QRgb *line = reinterpret_cast<const QRgb *>(patch.constScanLine(y));
+                        for (int x = 0; x < w; ++x) {
+                            QRgb px = line[x];
+                            chR[y * w + x] = static_cast<uint8_t>(qRed(px));
+                            chG[y * w + x] = static_cast<uint8_t>(qGreen(px));
+                            chB[y * w + x] = static_cast<uint8_t>(qBlue(px));
+                        }
+                    }
+
+                    std::vector<uint8_t> bgR = chR, bgG = chG, bgB = chB;
+                    boxBlurChannel(bgR, w, h, blurR, 2);
+                    boxBlurChannel(bgG, w, h, blurR, 2);
+                    boxBlurChannel(bgB, w, h, blurR, 2);
+
+                    QImage flatRgb(w, h, QImage::Format_RGB32);
+                    for (int y = 0; y < h; ++y) {
+                        QRgb *dst = reinterpret_cast<QRgb *>(flatRgb.scanLine(y));
+                        for (int x = 0; x < w; ++x) {
+                            int idx = y * w + x;
+                            int r = clampCoord(int(chR[idx]) * 255 / std::max(1, int(bgR[idx])), 0, 255);
+                            int g = clampCoord(int(chG[idx]) * 255 / std::max(1, int(bgG[idx])), 0, 255);
+                            int b = clampCoord(int(chB[idx]) * 255 / std::max(1, int(bgB[idx])), 0, 255);
+                            dst[x] = qRgb(r, g, b);
+                        }
+                    }
+
+                    QImage gray8 = flatRgb.convertToFormat(QImage::Format_Grayscale8);
+                    out.sharpness = computeLaplacianSharpness(gray8);
+
+                    // 2. Выделение основного компонента крыла в центре ROI для точной ориентации PCA
+                    std::vector<double> warmArr(w * h, 0.0);
+                    std::vector<double> warmSamples;
+                    warmSamples.reserve((w * h) / 4);
+
+                    for (int y = 0; y < h; ++y) {
+                        const QRgb *line = reinterpret_cast<const QRgb *>(flatRgb.constScanLine(y));
+                        for (int x = 0; x < w; ++x) {
+                            QRgb px = line[x];
+                            double warm = std::max(0.0, 0.5 * (qRed(px) + qGreen(px)) - qBlue(px));
+                            warmArr[y * w + x] = warm;
+                            warmSamples.push_back(warm);
+                        }
+                    }
+
+                    std::sort(warmSamples.begin(), warmSamples.end());
+                    double bgWarm     = warmSamples[qBound<size_t>(0, (warmSamples.size() * 25) / 100, warmSamples.size() - 1)];
+                    double highWarm   = warmSamples[qBound<size_t>(0, (warmSamples.size() * 96) / 100, warmSamples.size() - 1)];
+                    double warmThresh = std::max(1.2, (highWarm - bgWarm) * 0.12);
+
+                    std::vector<uint8_t> wingMask(w * h, 0);
+                    for (int i = 0; i < w * h; ++i) {
+                        if ((warmArr[i] - bgWarm) >= warmThresh) wingMask[i] = 1;
+                    }
+
+                    std::vector<uint8_t> closedMask(w * h, 0);
+                    const int closeR = 3;
+                    for (int y = closeR; y < h - closeR; ++y) {
+                        for (int x = closeR; x < w - closeR; ++x) {
+                            if (!wingMask[y * w + x]) continue;
+                            for (int dy = -closeR; dy <= closeR; ++dy) {
+                                for (int dx = -closeR; dx <= closeR; ++dx) {
+                                    if (dx * dx + dy * dy <= closeR * closeR + 2) {
+                                        closedMask[(y + dy) * w + (x + dx)] = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    std::vector<int> bestPixels;
+                    std::vector<uint8_t> vis(w * h, 0);
+                    std::vector<int> stack;
+                    const int dx8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+                    const int dy8[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+
+                    int cxRoi = w / 2, cyRoi = h / 2;
+                    for (int y = 2; y < h - 2; ++y) {
+                        for (int x = 2; x < w - 2; ++x) {
+                            int sIdx = y * w + x;
+                            if (!closedMask[sIdx] || vis[sIdx]) continue;
+
+                            std::vector<int> comp;
+                            stack.clear();
+                            stack.push_back(sIdx);
+                            vis[sIdx] = 1;
+                            bool nearCenter = false;
+
+                            while (!stack.empty()) {
+                                int cur = stack.back();
+                                stack.pop_back();
+                                comp.push_back(cur);
+                                int lx = cur % w, ly = cur / w;
+                                if (std::abs(lx - cxRoi) <= w / 3 && std::abs(ly - cyRoi) <= h / 3) {
+                                    nearCenter = true;
+                                }
+                                for (int d = 0; d < 8; ++d) {
+                                    int nx = lx + dx8[d], ny = ly + dy8[d];
+                                    if (nx >= 1 && nx < w - 1 && ny >= 1 && ny < h - 1) {
+                                        int nIdx = ny * w + nx;
+                                        if (closedMask[nIdx] && !vis[nIdx]) {
+                                            vis[nIdx] = 1;
+                                            stack.push_back(nIdx);
+                                        }
+                                    }
+                                }
+                            }
+                            if (nearCenter && comp.size() > bestPixels.size()) {
+                                bestPixels = std::move(comp);
+                            }
+                        }
+                    }
+                    if (bestPixels.size() < 400) return out;
+
+                    // 3. Взвешенный PCA + проверка канонической ориентации (передний край сверху, корень слева)
+                    double m00 = 0.0, m10 = 0.0, m01 = 0.0;
+                    for (int idx : bestPixels) {
+                        double weight = std::max(1.0, 255.0 - gray8.constScanLine(idx / w)[idx % w]);
+                        m00 += weight;
+                        m10 += (idx % w) * weight;
+                        m01 += (idx / w) * weight;
+                    }
+                    double cx = m10 / m00, cy = m01 / m00;
+
+                    double mu20 = 0.0, mu02 = 0.0, mu11 = 0.0;
+                    for (int idx : bestPixels) {
+                        double weight = std::max(1.0, 255.0 - gray8.constScanLine(idx / w)[idx % w]);
+                        double dx = (idx % w) - cx, dy = (idx / w) - cy;
+                        mu20 += dx * dx * weight;
+                        mu02 += dy * dy * weight;
+                        mu11 += dx * dy * weight;
+                    }
+                    double theta = 0.5 * std::atan2(2.0 * mu11, mu20 - mu02);
+
+                    QTransform rotOnly;
+                    rotOnly.translate(cx, cy);
+                    rotOnly.rotate(-qRadiansToDegrees(theta));
+                    rotOnly.translate(-cx, -cy);
+
+                    QRectF rotB = rotOnly.mapRect(QRectF(0, 0, w, h));
+                    QTransform toPre;
+                    toPre.translate(-rotB.left(), -rotB.top());
+                    QTransform preT = rotOnly * toPre;
+
+                    int aw = std::max(24, qCeil(rotB.width()) + 4);
+                    int ah = std::max(24, qCeil(rotB.height()) + 4);
+                    QPointF alC = preT.map(QPointF(cx, cy));
+
+                    double topMass = 0.0, botMass = 0.0;
+                    for (int idx : bestPixels) {
+                        QPointF ap = preT.map(QPointF(idx % w, idx / w));
+                        double d = std::max(0.0, 255.0 - gray8.constScanLine(idx / w)[idx % w]);
+                        if (ap.y() < alC.y()) topMass += d;
+                        else botMass += d;
+                    }
+
+                    QTransform toAl = preT;
+                    if (botMass > topMass * 1.04) {
+                        QTransform flV;
+                        flV.translate(aw * 0.5, ah * 0.5);
+                        flV.scale(1.0, -1.0);
+                        flV.translate(-aw * 0.5, -ah * 0.5);
+                        toAl = toAl * flV;
+                    }
+
+                    double fMinX = 1e18, fMaxX = -1e18;
+                    for (int idx : bestPixels) {
+                        QPointF ap = toAl.map(QPointF(idx % w, idx / w));
+                        fMinX = std::min(fMinX, ap.x());
+                        fMaxX = std::max(fMaxX, ap.x());
+                    }
+                    double fSpanX = std::max(1.0, fMaxX - fMinX);
+
+                    double lMinY = 1e18, lMaxY = -1e18, rMinY = 1e18, rMaxY = -1e18;
+                    for (int idx : bestPixels) {
+                        QPointF ap = toAl.map(QPointF(idx % w, idx / w));
+                        double tx = (ap.x() - fMinX) / fSpanX;
+                        if (tx < 0.25) {
+                            lMinY = std::min(lMinY, ap.y());
+                            lMaxY = std::max(lMaxY, ap.y());
+                        } else if (tx > 0.65 && tx < 0.92) {
+                            rMinY = std::min(rMinY, ap.y());
+                            rMaxY = std::max(rMaxY, ap.y());
+                        }
+                    }
+                    double wLeft  = (lMaxY > lMinY) ? (lMaxY - lMinY) : 0.0;
+                    double wRight = (rMaxY > rMinY) ? (rMaxY - rMinY) : 0.0;
+
+                    if (wLeft > wRight * 1.15) {
+                        QTransform flH;
+                        flH.translate(aw * 0.5, ah * 0.5);
+                        flH.scale(-1.0, 1.0);
+                        flH.translate(-aw * 0.5, -ah * 0.5);
+                        toAl = toAl * flH;
+                    }
+
+                    bool invOk = false;
+                    QTransform fromAl = toAl.inverted(&invOk);
+                    if (!invOk) return out;
+
+                    // 4. Физический рендеринг выровненного и повёрнутого крыла в новый QImage
+                    QImage alignedRgb(aw, ah, QImage::Format_RGB32);
+                    alignedRgb.fill(Qt::white);
+                    {
+                        QPainter p(&alignedRgb);
+                        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                        p.setTransform(toAl);
+                        p.drawImage(0, 0, flatRgb);
+                    }
+
+                    // Полная обратная матрица: из координат alignedRgb -> в координаты исходного скана
+                    QTransform shiftToSheet;
+                    shiftToSheet.translate(roi.left(), roi.top());
+
+                    // 5. Построение чистой бинарной карты жилок (чёрное/белое) по красному каналу выровненного кропа
+                    QImage veinBin(aw, ah, QImage::Format_Grayscale8);
+                    veinBin.fill(0);
+                    {
+                        std::vector<int> intR((aw + 1) * (ah + 1), 0);
+                        std::vector<int> rVals;
+                        rVals.reserve((aw * ah) / 4);
+
+                        for (int y = 0; y < ah; ++y) {
+                            const QRgb *line = reinterpret_cast<const QRgb *>(alignedRgb.constScanLine(y));
+                            int rowSum = 0;
+                            for (int x = 0; x < aw; ++x) {
+                                int rVal = qRed(line[x]);
+                                rowSum += rVal;
+                                intR[(y + 1) * (aw + 1) + (x + 1)] = intR[y * (aw + 1) + (x + 1)] + rowSum;
+                                if ((x & 1) == 0 && (y & 1) == 0 && rVal < 248) {
+                                    rVals.push_back(rVal);
+                                }
+                            }
+                        }
+
+                        double filmR = 245.0, veinR = 120.0;
+                        if (rVals.size() >= 20) {
+                            std::sort(rVals.begin(), rVals.end());
+                            veinR = rVals[qBound<size_t>(0, (rVals.size() * 10) / 100, rVals.size() - 1)];
+                            filmR = rVals[qBound<size_t>(0, (rVals.size() * 82) / 100, rVals.size() - 1)];
+                        }
+                        double rContrast = std::max(8.0, filmR - veinR);
+                        double minDrop   = qBound(2.5, rContrast * 0.14, 14.0);
+                        int winR         = qBound(6, std::min(aw, ah) / 16, 14);
+
+                        std::vector<uint8_t> rawVein(aw * ah, 0);
+                        for (int y = 1; y < ah - 1; ++y) {
+                            const QRgb *line = reinterpret_cast<const QRgb *>(alignedRgb.constScanLine(y));
+                            int y1 = std::max(0, y - winR), y2 = std::min(ah - 1, y + winR);
+                            for (int x = 1; x < aw - 1; ++x) {
+                                int rVal = qRed(line[x]);
+                                if (rVal >= 246) continue;
+                                int x1 = std::max(0, x - winR), x2 = std::min(aw - 1, x + winR);
+                                int area = (x2 - x1 + 1) * (y2 - y1 + 1);
+                                int sum = intR[(y2 + 1) * (aw + 1) + (x2 + 1)]
+                                        - intR[y1 * (aw + 1) + (x2 + 1)]
+                                        - intR[(y2 + 1) * (aw + 1) + x1]
+                                        + intR[y1 * (aw + 1) + x1];
+                                double locMean = double(sum) / area;
+                                if ((locMean - rVal) >= minDrop) {
+                                    rawVein[y * aw + x] = 1;
+                                }
+                            }
+                        }
+
+                        // Убираем одиночные шумовые точки (< 2 соседей)
+                        std::vector<uint8_t> cleanVein(aw * ah, 0);
+                        for (int y = 1; y < ah - 1; ++y) {
+                            for (int x = 1; x < aw - 1; ++x) {
+                                if (!rawVein[y * aw + x]) continue;
+                                int nb = rawVein[(y - 1) * aw + (x - 1)] + rawVein[(y - 1) * aw + x] + rawVein[(y - 1) * aw + (x + 1)] +
+                                         rawVein[y * aw + (x - 1)]                                   + rawVein[y * aw + (x + 1)] +
+                                         rawVein[(y + 1) * aw + (x - 1)] + rawVein[(y + 1) * aw + x] + rawVein[(y + 1) * aw + (x + 1)];
+                                if (nb >= 2) {
+                                    cleanVein[y * aw + x] = 1;
+                                }
+                            }
+                        }
+
+                        // Направленное мостиковое замыкание микроразрывов (до 4 px) строго вдоль 4 осей жилок
+                        const int dirX[4] = { 1, 0, 1,  1 };
+                        const int dirY[4] = { 0, 1, 1, -1 };
+
+                        for (int y = 4; y < ah - 4; ++y) {
+                            uchar *dst = veinBin.scanLine(y);
+                            for (int x = 4; x < aw - 4; ++x) {
+                                if (cleanVein[y * aw + x]) {
+                                    dst[x] = 255;
+                                    continue;
+                                }
+                                for (int d = 0; d < 4; ++d) {
+                                    bool hitNeg = false, hitPos = false;
+                                    for (int s = 1; s <= 4; ++s) {
+                                        if (cleanVein[(y - dirY[d] * s) * aw + (x - dirX[d] * s)]) hitNeg = true;
+                                        if (cleanVein[(y + dirY[d] * s) * aw + (x + dirX[d] * s)]) hitPos = true;
+                                    }
+                                    if (hitNeg && hitPos) {
+                                        dst[x] = 255;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    out.alignedRgb = std::move(alignedRgb);
+
+                    out.veinBinary = std::move(veinBin);
+                    out.toOriginal = fromAl * shiftToSheet;
+                    out.valid = true;
+                    return out;
+                }
+
+
+                // =============================================================================
+                // ЭТАП 3: Поиск радиальной ячейки (P1, P2) по двум картам (veinBinary + alignedRgb)
+                // =============================================================================
+                bool MainWindow::findRadialCellBoxInWing(const NormalizedWingCrop &normCrop,
+                                                         QPolygonF &outRadialBoxOrig,
+                                                         QPointF &outP1Orig,
+                                                         QPointF &outP2Orig) const
+                {
+                    outRadialBoxOrig.clear();
+                    if (!normCrop.valid || normCrop.alignedRgb.isNull() || normCrop.veinBinary.isNull()) return false;
+
+                    const QImage &rgb = normCrop.alignedRgb;
+                    const QImage &bin = normCrop.veinBinary;
+                    int aw = bin.width();
+                    int ah = bin.height();
+                    if (aw < 50 || ah < 30 || rgb.width() != aw || rgb.height() != ah) return false;
+
+                    // 1. Читаем бинарную карту жилок и оставляем ТОЛЬКО центральное крыло (отсекаем углы соседних крыльев)
+                    std::vector<uint8_t> rawWall(aw * ah, 0);
+                    for (int y = 0; y < ah; ++y) {
+                        const uchar *bLine = bin.constScanLine(y);
+                        for (int x = 0; x < aw; ++x) {
+                            if (bLine[x] > 128) rawWall[y * aw + x] = 1;
+                        }
+                    }
+
+                    std::vector<uint8_t> groupMask(aw * ah, 0);
+                    const int gRad = 5;
+                    for (int y = gRad; y < ah - gRad; ++y) {
+                        for (int x = gRad; x < aw - gRad; ++x) {
+                            if (!rawWall[y * aw + x]) continue;
+                            for (int dy = -gRad; dy <= gRad; ++dy) {
+                                for (int dx = -gRad; dx <= gRad; ++dx) {
+                                    if (dx * dx + dy * dy <= gRad * gRad + 2) {
+                                        groupMask[(y + dy) * aw + (x + dx)] = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    std::vector<uint8_t> gVis(aw * ah, 0);
+                    std::vector<int> gStack;
+                    std::vector<int> mainWingPixels;
+                    const int dx8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+                    const int dy8[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+                    int cxMid = aw / 2, cyMid = ah / 2;
+
+                    for (int y = 2; y < ah - 2; ++y) {
+                        for (int x = 2; x < aw - 2; ++x) {
+                            int sIdx = y * aw + x;
+                            if (!groupMask[sIdx] || gVis[sIdx]) continue;
+
+                            std::vector<int> comp;
+                            gStack.clear();
+                            gStack.push_back(sIdx);
+                            gVis[sIdx] = 1;
+                            bool hitsCenter = false;
+
+                            while (!gStack.empty()) {
+                                int cur = gStack.back();
+                                gStack.pop_back();
+                                comp.push_back(cur);
+                                int lx = cur % aw, ly = cur / aw;
+                                if (std::abs(lx - cxMid) <= aw / 4 && std::abs(ly - cyMid) <= ah / 4) {
+                                    hitsCenter = true;
+                                }
+                                for (int d = 0; d < 8; ++d) {
+                                    int nx = lx + dx8[d], ny = ly + dy8[d];
+                                    if (nx >= 1 && nx < aw - 1 && ny >= 1 && ny < ah - 1) {
+                                        int nIdx = ny * aw + nx;
+                                        if (groupMask[nIdx] && !gVis[nIdx]) {
+                                            gVis[nIdx] = 1;
+                                            gStack.push_back(nIdx);
+                                        }
+                                    }
+                                }
+                            }
+                            if (hitsCenter && comp.size() > mainWingPixels.size()) {
+                                mainWingPixels = std::move(comp);
+                            }
+                        }
+                    }
+
+                    std::vector<uint8_t> mainRegion(aw * ah, 0);
+                    for (int idx : mainWingPixels) mainRegion[idx] = 1;
+
+                    std::vector<uint8_t> wall(aw * ah, 0);
+                    double fMinX = 1e18, fMaxX = -1e18, fMinY = 1e18, fMaxY = -1e18;
+                    int wallCount = 0;
+
+                    for (int y = 0; y < ah; ++y) {
+                        for (int x = 0; x < aw; ++x) {
+                            int idx = y * aw + x;
+                            if (rawWall[idx] && (mainRegion.empty() || mainRegion[idx])) {
+                                wall[idx] = 1;
+                                wallCount++;
+                                fMinX = std::min(fMinX, double(x));
+                                fMaxX = std::max(fMaxX, double(x));
+                                fMinY = std::min(fMinY, double(y));
+                                fMaxY = std::max(fMaxY, double(y));
+                            }
+                        }
+                    }
+                    if (wallCount < 180) return false;
+
+                    double fSpanX = std::max(1.0, fMaxX - fMinX);
+                    double fSpanY = std::max(1.0, fMaxY - fMinY);
+                    if (fSpanX < 55.0 || fSpanY < 18.0) return false;
+
+                    struct BinaryCell {
+                        QVector<QPoint> pts;
+                        int minX = 1000000, maxX = -1000000;
+                        int minY = 1000000, maxY = -1000000;
+                        double normCX = 0.0;
+                        double normCY = 0.0;
+                        double lenX = 0.0;
+                        double lenY = 0.0;
+                    };
+
+                    const int fdx[4] = { 1, -1, 0, 0 };
+                    const int fdy[4] = { 0, 0, 1, -1 };
+                    int minCellArea = std::max(35, qRound((fSpanX * fSpanY) * 0.002));
+                    int maxCellArea = qRound((fSpanX * fSpanY) * 0.28);
+
+                    auto extractCandidateCells = [&](const std::vector<uint8_t> &grid) -> QVector<BinaryCell> {
+                        QVector<BinaryCell> found;
+                        std::vector<uint8_t> vis(aw * ah, 0);
+                        std::vector<int> stack;
+
+                        for (int y = 2; y < ah - 2; ++y) {
+                            for (int x = 2; x < aw - 2; ++x) {
+                                int idx = y * aw + x;
+                                if (grid[idx] || vis[idx]) continue;
+
+                                QVector<QPoint> cPts;
+                                stack.clear();
+                                stack.push_back(idx);
+                                vis[idx] = 1;
+                                bool touchesBorder = false;
+                                int cMinX = x, cMaxX = x, cMinY = y, cMaxY = y;
+                                double sx = 0.0, sy = 0.0;
+
+                                while (!stack.empty()) {
+                                    int cur = stack.back();
+                                    stack.pop_back();
+                                    int lx = cur % aw, ly = cur / aw;
+                                    if (lx == 0 || lx == aw - 1 || ly == 0 || ly == ah - 1) {
+                                        touchesBorder = true;
+                                    }
+                                    cPts.append(QPoint(lx, ly));
+                                    sx += lx;
+                                    sy += ly;
+                                    cMinX = std::min(cMinX, lx);
+                                    cMaxX = std::max(cMaxX, lx);
+                                    cMinY = std::min(cMinY, ly);
+                                    cMaxY = std::max(cMaxY, ly);
+
+                                    for (int d = 0; d < 4; ++d) {
+                                        int nx = lx + fdx[d], ny = ly + fdy[d];
+                                        if (nx >= 0 && nx < aw && ny >= 0 && ny < ah) {
+                                            int nIdx = ny * aw + nx;
+                                            if (!grid[nIdx] && !vis[nIdx]) {
+                                                vis[nIdx] = 1;
+                                                stack.push_back(nIdx);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (touchesBorder || cPts.size() < minCellArea || cPts.size() > maxCellArea) continue;
+
+                                double ccx = sx / cPts.size();
+                                double ccy = sy / cPts.size();
+                                double normCX = (ccx - fMinX) / fSpanX;
+                                double normCY = (ccy - fMinY) / fSpanY;
+
+                                // Радиальная ячейка всегда у верхнего (костального) края в правой половине крыла
+                                if (normCY > 0.36 || normCX < 0.48 || normCX > 0.89) continue;
+                                if (cMinX < fMinX + fSpanX * 0.39) continue;
+
+                                double lenX = cMaxX - cMinX + 1;
+                                double lenY = std::max(1.0, double(cMaxY - cMinY + 1));
+                                double aspect = lenX / lenY;
+
+                                // Отсекаем слипшиеся по вертикали двойные ячейки
+                                if (lenY > fSpanY * 0.20 || aspect < 2.5 || aspect > 10.5 || lenX < fSpanX * 0.20) continue;
+
+                                BinaryCell bc;
+                                bc.pts    = std::move(cPts);
+                                bc.minX   = cMinX;
+                                bc.maxX   = cMaxX;
+                                bc.minY   = cMinY;
+                                bc.maxY   = cMaxY;
+                                bc.normCX = normCX;
+                                bc.normCY = normCY;
+                                bc.lenX   = lenX;
+                                bc.lenY   = lenY;
+                                found.append(std::move(bc));
+                            }
+                        }
+                        return found;
+                    };
+
+                    // Проход 1: ищем замкнутую полость на исходной бинарной карте (идеальная точность углов)
+                    QVector<BinaryCell> cells = extractCandidateCells(wall);
+
+                    // Проход 2 (резервный): замыкаем микроразрывы 3x3
+                    if (cells.isEmpty()) {
+                        std::vector<uint8_t> closedWall(aw * ah, 0);
+                        for (int y = 1; y < ah - 1; ++y) {
+                            for (int x = 1; x < aw - 1; ++x) {
+                                if (!wall[y * aw + x]) continue;
+                                for (int dy = -1; dy <= 1; ++dy) {
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        closedWall[(y + dy) * aw + (x + dx)] = 1;
+                                    }
+                                }
+                            }
+                        }
+                        cells = extractCandidateCells(closedWall);
+                    }
+
+                    // Проход 3 (резервный для крыльев с разрывом в нижней стенке Rs, как на Крыле #10):
+                    // находим самое широкое «ядро» радиальной ячейки (x = 0.58..0.76) и идём от него влево и вправо до схождения стенок
+                    if (cells.isEmpty()) {
+                        int xCoreStart = std::max(3, qRound(fMinX + fSpanX * 0.56));
+                        int xCoreEnd   = std::min(aw - 4, qRound(fMinX + fSpanX * 0.78));
+                        int yTopLim    = std::max(2, qRound(fMinY));
+                        int yBotLim    = std::min(ah - 4, qRound(fMinY + fSpanY * 0.36));
+                        int maxGap     = std::max(10, qRound(fSpanY * 0.19));
+
+                        struct SliceBand { int x, y1, y2, gap; };
+                        QVector<SliceBand> coreBands;
+
+                        for (int x = xCoreStart; x <= xCoreEnd; ++x) {
+                            int topWall = -1;
+                            for (int y = yTopLim; y <= yBotLim; ++y) {
+                                if (wall[y * aw + x]) { topWall = y; break; }
+                            }
+                            if (topWall < 0) continue;
+
+                            int yGapStart = topWall + 1;
+                            while (yGapStart <= yBotLim && wall[yGapStart * aw + x]) yGapStart++;
+
+                            int botWall = -1;
+                            for (int y = yGapStart + 4; y <= yBotLim; ++y) {
+                                if (wall[y * aw + x]) { botWall = y; break; }
+                            }
+
+                            int gap = botWall - yGapStart;
+                            if (botWall > 0 && gap >= 4 && gap <= maxGap) {
+                                coreBands.append({ x, yGapStart, botWall - 1, gap });
+                            }
+                        }
+
+                        if (!coreBands.isEmpty()) {
+                            // Берём срез с максимальной высотой просвета в ядре ячейки
+                            int bestCore = 0;
+                            for (int i = 1; i < coreBands.size(); ++i) {
+                                if (coreBands[i].gap > coreBands[bestCore].gap) bestCore = i;
+                            }
+
+                            QVector<SliceBand> fullBands;
+                            fullBands.append(coreBands[bestCore]);
+
+                            // Идём влево от ядра до схождения стенок (P1), перешагивая разрывы в нижней жилке
+                            int curTop = coreBands[bestCore].y1;
+                            int curBot = coreBands[bestCore].y2;
+                            int xLeftMin = std::max(3, qRound(fMinX + fSpanX * 0.41));
+                            int missLeft = 0;
+
+                            for (int x = coreBands[bestCore].x - 1; x >= xLeftMin; --x) {
+                                int topW = -1;
+                                for (int y = std::max(2, curTop - 3); y <= std::min(ah - 3, curTop + 4); ++y) {
+                                    if (wall[y * aw + x]) { topW = y; break; }
+                                }
+                                if (topW < 0) {
+                                    if (++missLeft > 18) break;
+                                    continue;
+                                }
+                                int gStart = topW + 1;
+                                while (gStart < ah - 2 && wall[gStart * aw + x]) gStart++;
+
+                                int botW = -1;
+                                for (int y = std::max(gStart, curBot - 4); y <= std::min(ah - 3, curBot + 3); ++y) {
+                                    if (wall[y * aw + x]) { botW = y; break; }
+                                }
+                                if (botW < 0) {
+                                    if (++missLeft > 22) break;
+                                    continue;
+                                }
+                                missLeft = 0;
+                                int gap = botW - gStart;
+                                if (gap <= 2) {
+                                    fullBands.prepend({ x, gStart, std::max(gStart, botW - 1), std::max(1, gap) });
+                                    break;
+                                }
+                                curTop = gStart;
+                                curBot = botW - 1;
+                                fullBands.prepend({ x, curTop, curBot, gap });
+                            }
+
+                            // Идём вправо от ядра до схождения стенок у вершины (P2)
+                            curTop = coreBands[bestCore].y1;
+                            curBot = coreBands[bestCore].y2;
+                            int xRightMax = std::min(aw - 4, qRound(fMinX + fSpanX * 0.90));
+                            int missRight = 0;
+
+                            for (int x = coreBands[bestCore].x + 1; x <= xRightMax; ++x) {
+                                int topW = -1;
+                                for (int y = std::max(2, curTop - 3); y <= std::min(ah - 3, curTop + 5); ++y) {
+                                    if (wall[y * aw + x]) { topW = y; break; }
+                                }
+                                if (topW < 0) {
+                                    if (++missRight > 14) break;
+                                    continue;
+                                }
+                                int gStart = topW + 1;
+                                while (gStart < ah - 2 && wall[gStart * aw + x]) gStart++;
+
+                                int botW = -1;
+                                for (int y = std::max(gStart, curBot - 5); y <= std::min(ah - 3, curBot + 3); ++y) {
+                                    if (wall[y * aw + x]) { botW = y; break; }
+                                }
+                                if (botW < 0) {
+                                    if (++missRight > 14) break;
+                                    continue;
+                                }
+                                missRight = 0;
+                                int gap = botW - gStart;
+                                if (gap <= 2) {
+                                    fullBands.append({ x, gStart, std::max(gStart, botW - 1), std::max(1, gap) });
+                                    break;
+                                }
+                                curTop = gStart;
+                                curBot = botW - 1;
+                                fullBands.append({ x, curTop, curBot, gap });
+                            }
+
+                            int spanXFound = fullBands.last().x - fullBands.first().x + 1;
+                            if (spanXFound >= qRound(fSpanX * 0.22) && fullBands.size() >= 10) {
+                                BinaryCell bc;
+                                for (const auto &b : fullBands) {
+                                    bc.minX = std::min(bc.minX, b.x);
+                                    bc.maxX = std::max(bc.maxX, b.x);
+                                    bc.minY = std::min(bc.minY, b.y1);
+                                    bc.maxY = std::max(bc.maxY, b.y2);
+                                    for (int y = b.y1; y <= b.y2; ++y) {
+                                        bc.pts.append(QPoint(b.x, y));
+                                    }
+                                }
+                                bc.lenX = bc.maxX - bc.minX + 1;
+                                bc.lenY = std::max(1, bc.maxY - bc.minY + 1);
+                                bc.normCX = (0.5 * (bc.minX + bc.maxX) - fMinX) / fSpanX;
+                                bc.normCY = (0.5 * (bc.minY + bc.maxY) - fMinY) / fSpanY;
+                                cells.append(std::move(bc));
+                            }
+                        }
+                    }
+
+                    if (cells.isEmpty()) return false;
+
+                    // 3. Выбираем радиальную ячейку (самая верхняя и длинная среди кандидатов)
+                    int bestIdx = -1;
+                    double bestScore = -1e18;
+                    for (int i = 0; i < cells.size(); ++i) {
+                        const BinaryCell &c = cells[i];
+                        double score = c.lenX * 2.5 - c.normCY * 180.0 + c.normCX * 40.0;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestIdx = i;
+                        }
+                    }
+                    if (bestIdx < 0) return false;
+
+                    const BinaryCell &radCell = cells[bestIdx];
+
+                    // 4. Находим острые углы полости: левый (P1) и правый (P2 — самая крайняя правая вершина ячейки)
+                    QPoint leftTip  = radCell.pts.first();
+                    QPoint rightTip = radCell.pts.first();
+                    double minLeftMetric  = 1e18;
+                    double maxRightMetric = -1e18;
+                    double minAllowedP1X  = fMinX + fSpanX * 0.39;
+
+                    for (const QPoint &pt : radCell.pts) {
+                        if (pt.x() >= minAllowedP1X) {
+                            double mL = pt.x() + 0.25 * pt.y();
+                            if (mL < minLeftMetric) {
+                                minLeftMetric = mL;
+                                leftTip = pt;
+                            }
+                        }
+                        // Для P2 ищем строго самую правую вершину схождения стенок (без задирания вверх)
+                        double mR = double(pt.x());
+                        if (mR > maxRightMetric) {
+                            maxRightMetric = mR;
+                            rightTip = pt;
+                        }
+                    }
+
+                    // Усредняем Y по всем пикселям самого правого столбца полости (точное острие угла)
+                    int rightMaxX = rightTip.x();
+                    double sumRightY = 0.0;
+                    int cntRightY = 0;
+                    for (const QPoint &pt : radCell.pts) {
+                        if (pt.x() >= rightMaxX - 1) {
+                            sumRightY += pt.y();
+                            cntRightY++;
+                        }
+                    }
+                    double exactRightY = (cntRightY > 0) ? (sumRightY / cntRightY) : double(rightTip.y());
+
+                    QPointF p1Al(leftTip.x() - 1.5, leftTip.y());
+                    QPointF p2Al(rightMaxX + 1.5, exactRightY);
+
+                    // 5. Субпиксельная доводка P1 и P2 по полутоновой карте alignedRgb (красный канал R)
+                    auto refineCornerOnRedMap = [&](const QPointF &startAl, bool isLeftCorner) -> QPointF {
+                        int cx = qRound(startAl.x());
+                        int cy = qRound(startAl.y());
+                        int sr = 4;
+
+                        std::vector<int> rVals;
+                        rVals.reserve(169);
+                        for (int dy = -6; dy <= 6; ++dy) {
+                            int y = cy + dy;
+                            if (y < 0 || y >= ah) continue;
+                            const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+                            for (int dx = -6; dx <= 6; ++dx) {
+                                int x = cx + dx;
+                                if (x >= 0 && x < aw) rVals.push_back(qRed(line[x]));
+                            }
+                        }
+                        if (rVals.size() < 10) return startAl;
+                        std::sort(rVals.begin(), rVals.end());
+                        double filmR = std::max(20.0, double(rVals[(rVals.size() * 85) / 100]));
+
+                        double bestScore = -1.0;
+                        QPointF bestPt = startAl;
+
+                        for (int dy = -sr; dy <= sr; ++dy) {
+                            int y = cy + dy;
+                            if (y < 2 || y >= ah - 2) continue;
+                            const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+                            for (int dx = -sr; dx <= sr; ++dx) {
+                                int x = cx + dx;
+                                if (x < 2 || x >= aw - 2) continue;
+                                if (dx * dx + dy * dy > sr * sr) continue;
+
+                                double dark = std::max(0.0, filmR - qRed(line[x]));
+                                if (dark < 4.0) continue;
+
+                                double dirSign = isLeftCorner ? 1.0 : -1.0;
+                                const QRgb *lUp = reinterpret_cast<const QRgb *>(rgb.constScanLine(y - 2));
+                                const QRgb *lDn = reinterpret_cast<const QRgb *>(rgb.constScanLine(y + 2));
+                                int xWall = clampCoord(qRound(x + dirSign * 4.0), 0, aw - 1);
+
+                                double wallUp = std::max(0.0, filmR - qRed(lUp[xWall]));
+                                double wallDn = std::max(0.0, filmR - qRed(lDn[xWall]));
+                                double prox   = std::exp(-(dx * dx + dy * dy) / 14.0);
+
+                                double score = dark * (1.0 + 0.04 * (wallUp + wallDn)) * prox;
+                                if (score > bestScore) {
+                                    bestScore = score;
+                                    bestPt = QPointF(x, y);
+                                }
+                            }
+                        }
+                        return bestPt;
+                    };
+
+                    p1Al = refineCornerOnRedMap(p1Al, true);
+                    p2Al = refineCornerOnRedMap(p2Al, false);
+
+
+                    if (std::hypot(p2Al.x() - p1Al.x(), p2Al.y() - p1Al.y()) < 45.0) return false;
+
+                    outRadialBoxOrig << normCrop.toOriginal.map(QPointF(radCell.minX, radCell.minY))
+                                     << normCrop.toOriginal.map(QPointF(radCell.maxX, radCell.minY))
+                                     << normCrop.toOriginal.map(QPointF(radCell.maxX, radCell.maxY))
+                                     << normCrop.toOriginal.map(QPointF(radCell.minX, radCell.maxY));
+
+                    outP1Orig = normCrop.toOriginal.map(p1Al);
+                    outP2Orig = normCrop.toOriginal.map(p2Al);
+                    return true;
+                }
+
+                // =============================================================================
+                // ПОЛНЫЙ АВТОПОИСК: Нарезка -> Нормализация -> Поиск P1, P2 -> Расстановка всех меток
+                // =============================================================================
+                void MainWindow::debugTestRadialAnchorsF6()
+                {
+                    if (!m_pixmapItem || !m_scene || m_originalImage.isNull()) return;
+
+                    QImage srcRgb = m_pixmapItem->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
+                    if (srcRgb.width() < 60 || srcRgb.height() < 60) return;
+
+                    int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+                    if (schemeIdx == 0 || schemeIdx == 1) {
+                        QMessageBox::information(
+                            this,
+                            "Автоматическая трассировка",
+                            "Автоматическая трассировка на листе доступна только для схем на 7 или 8 меток."
+                        );
+                        return;
+                    }
+
+                    QProgressDialog progress("Поиск крыльев на изображении...", "Отмена", 0, 100, this);
+                    progress.setWindowTitle("Автоматическая трассировка");
+                    progress.setWindowModality(Qt::WindowModal);
+                    progress.setMinimumDuration(120);
+                    progress.setValue(5);
+                    QApplication::processEvents();
+                    if (progress.wasCanceled()) return;
+
+                    // 1. Нарезка общего скана на отдельные крылья
+                    QVector<QRect> wingBoxes = detectWingCropsFromSheet(srcRgb);/////////////////////////////////
+                    if (wingBoxes.isEmpty()) {
+                        progress.setValue(100);
+                        setTopConsoleText("Автотрассировка: на изображении не найдено ни одного крыла");
+                        return;
+                    }
+
+                    progress.setValue(15);
+                    QApplication::processEvents();
+                    if (progress.wasCanceled()) return;
+
+
+                    bool needProboscis = currentSchemeHasProboscis();
+                    double reqConfThresh = m_autoConfidenceCombo ? m_autoConfidenceCombo->currentData().toDouble() : 0.90;
+
+                    struct ConfirmedWingCandidate {
+                        QRect bbox;
+                        QPointF p1Orig;
+                        QPointF p2Orig;
+                    };
+                    QVector<ConfirmedWingCandidate> confirmedWings;
+                    bool wasCanceled = false;
+
+                    const int totalCrops = wingBoxes.size();
+                    for (int idx = 0; idx < totalCrops; ++idx) {
+                        if (progress.wasCanceled()) {
+                            wasCanceled = true;
+                            break;
+                        }
+                        progress.setLabelText(QString("Поиск крыльев: %1 из %2...").arg(idx + 1).arg(totalCrops));
+                        progress.setValue(15 + qRound(40.0 * idx / totalCrops));
+                        QApplication::processEvents();
+
+                        const QRect &wbRect = wingBoxes[idx];
+                        NormalizedWingCrop normCrop = normalizeAndAlignWingCrop(srcRgb, wbRect);
+                        if (!normCrop.valid) continue;
+
+                        QPolygonF radPolyOrig;
+                        QPointF p1Orig, p2Orig;
+                        if (!findRadialCellBoxInWing(normCrop, radPolyOrig, p1Orig, p2Orig)) continue;
+
+                        confirmedWings.append({ wbRect, p1Orig, p2Orig });
+                    }
+
+                    int radFoundCount = confirmedWings.size();
+
+                    pushUndoSnapshot(captureUndoSnapshot());
+                    clearMarkerSelection();
+
+                    m_samples.clear();
+                    for (MarkerItem *m : m_markers) {
+                        if (m) {
+                            m_scene->removeItem(m);
+                            delete m;
+                        }
+                    }
+                    m_markers.clear();
+
+
+                    int placedWingsCount = 0;
+                    int probFoundCount = 0;
+
+
+                    for (int idx = 0; idx < confirmedWings.size(); ++idx) {
+                        if (progress.wasCanceled()) {
+                            wasCanceled = true;
+                            break;
+                        }
+
+                        progress.setLabelText(QString("Разметка образца %1 из %2...").arg(idx + 1).arg(confirmedWings.size()));
+                        progress.setValue(55 + qRound(40.0 * idx / std::max<qsizetype>(1, confirmedWings.size())));
+                        QApplication::processEvents();
+
+                        QPointF p1Orig = confirmedWings[idx].p1Orig;
+                        QPointF p2Orig = confirmedWings[idx].p2Orig;
+
+                        // 4. Проверяем достоверность и вызываем нативный autoPlaceFromTwoAnchors(p1Scene, p2Scene)
+                        QPointF p1Scene = mapImageToScene(p1Orig);
+                        QPointF p2Scene = mapImageToScene(p2Orig);
+                        QVector<QPointF> scenePts8 = predictWingFromTwoAnchors(p1Scene, p2Scene);
+                        if (scenePts8.size() < 8) continue;
+
+                        QVector<QPointF> origPts8(8);
+                        for (int k = 0; k < 8; ++k) {
+                            origPts8[k] = mapSceneToImage(scenePts8[k]);
+                        }
+
+                        QVector<int> weakSlots;
+                        double wingConf = evaluateWingPlacementConfidence(srcRgb, origPts8, weakSlots);
+                        if (reqConfThresh > 0.01 && wingConf < reqConfThresh) continue;
+
+                        int prevSamplesCount = m_samples.size();
+                        m_suppressNoProboscisWarning = true;
+                        autoPlaceFromTwoAnchors(p1Scene, p2Scene);
+                        m_suppressNoProboscisWarning = false;
+
+
+                        if (m_samples.size() > prevSamplesCount) {
+                            int placedIdx = m_activeSampleForImgAdj;
+                            if (placedIdx < 0 || placedIdx >= m_samples.size()) {
+                                placedIdx = m_samples.size() - 1;
+                            }
+                            SampleGroup &grp = m_samples[placedIdx];
+                            grp.autoConfidence = wingConf;
+                            if (wingConf < 0.90) {
+                                grp.needsManualReview = true;
+                                QStringList slotNames;
+                                for (int sl : weakSlots) slotNames << QString("P%1").arg(sl + 1);
+                                grp.lowConfidenceHint = QString("Низкая достоверность авторазметки (%1%)%2 — требуется проверка меток")
+                                        .arg(qRound(wingConf * 100.0))
+                                        .arg(slotNames.isEmpty() ? "" : QString(" [узлы: %1]").arg(slotNames.join(", ")));
+                            }
+
+                            placedWingsCount++;
+                            if (needProboscis && grp.activeProbCount() == 2) {
+                                probFoundCount++;
+                            }
+                        }
+
+
+                    }
+
+                    progress.setValue(100);
+
+                    if (placedWingsCount == 0 && !wasCanceled) {
+                        if (reqConfThresh >= 0.89 && radFoundCount > 0) {
+                            QMessageBox::warning(
+                                this,
+                                "Недостаточная достоверность скана",
+                                QString("На изображении найдено крыльев: %1, но ни одно из них не прошло порог достоверности ≥ 90%.\n\n"
+                                        "Вы можете выбрать уровень достоверности «Средняя (≥ 50%)» или «Низкая (все подряд)» "
+                                        "на панели инструментов и проверить проблемные крылья вручную.")
+                                .arg(radFoundCount)
+                            );
+                        }
+                    }
+
+                    if (needProboscis && placedWingsCount > 0 && probFoundCount == 0 && !wasCanceled) {
+                        QMessageBox::warning(
+                            this,
+                            "Хоботки не обнаружены",
+                            "На изображении рядом с найденными крыльями не обнаружены хоботки.\n\n"
+                            "После нажатия «ОК» программа автоматически перейдёт в режим разметки без хоботка."
+                        );
+
+                        int curIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 5;
+                        int noProbSchemeIdx = (curIdx == 1) ? 0 : (curIdx == 3) ? 2 : 4;
+                        if (m_schemeCombo) {
+                            QSignalBlocker b(m_schemeCombo);
+                            m_schemeCombo->setCurrentIndex(noProbSchemeIdx);
+                        }
+                        m_prevSchemeIdx = noProbSchemeIdx;
+                        needProboscis = false;
+                        m_pendingDpiEstimateMode = 0;
+
+                        for (SampleGroup &grp : m_samples) {
+                            ensureSampleSlots(grp);
+                        }
+                    }
+
+                    setWorkMode(m_workMode);
+                    sortSamplesSpatially();
+                    rebuildMarkerNumbers();
+                    updateGroupList();
+
+                    setFileDirty(true);
+                    hideAnalysisTabs();
+
+                    if (m_batchMode == BatchMode::Merge) {
+                        syncCurrentPageToMergedData();
+                    } else if (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()) {
+                        syncCurrentInnerPageToSeparateData();
+                    }
+
+                    if (m_pendingDpiEstimateMode > 0 && m_imageDpiX <= 0.0) {
+                        estimateDpiFromFirstWing(m_pendingDpiEstimateMode == 1);
+                    }
+                    updateTopConsoleForSample(-1);
+
+                    int reviewNeededCount = 0;
+                    for (const SampleGroup &g : m_samples) {
+                        if (g.needsManualReview) reviewNeededCount++;
+                    }
+
+                    auto declineRu = [](int n, const QString &form1, const QString &form24, const QString &form50) -> QString {
+                        int m100 = qAbs(n) % 100;
+                        int m10  = qAbs(n) % 10;
+                        if (m100 >= 11 && m100 <= 19) return form50;
+                        if (m10 == 1) return form1;
+                        if (m10 >= 2 && m10 <= 4) return form24;
+                        return form50;
+                    };
+
+                    int wingsWithoutProb = needProboscis ? (placedWingsCount - probFoundCount) : 0;
+                    QString probNote = needProboscis
+                            ? QString(", %1: %2").arg(declineRu(probFoundCount, "хоботок", "хоботка", "хоботков")).arg(probFoundCount)
+                            : "";
+                    if (needProboscis && wingsWithoutProb > 0) {
+                        probNote += QString(" | %1 без хоботка — %2")
+                                .arg(declineRu(wingsWithoutProb, "крыло", "крыла", "крыльев"))
+                                .arg(wingsWithoutProb);
+                    }
+
+                    QString reviewNote;
+                    if (reviewNeededCount > 0) {
+                        const QString sampWord = declineRu(reviewNeededCount, "образец", "образца", "образцов");
+                        const QString reqWord  = (reviewNeededCount % 100 != 11 && reviewNeededCount % 10 == 1)
+                                ? "требует" : "требуют";
+                        reviewNote = QString(" | ВНИМАНИЕ: %1 %2 с достоверностью < 90% %3 проверки")
+                                .arg(reviewNeededCount)
+                                .arg(sampWord)
+                                .arg(reqWord);
+                    }
+                    QString cancelNote = wasCanceled ? " (прервано пользователем)" : "";
+
+                    setTopConsoleText(QString("Авторазметка завершена%1: найдено %2 — %3, размечено — %4 (%5: %6%7)%8")
+                                      .arg(cancelNote)
+                                      .arg(declineRu(wingBoxes.size(), "крыло", "крыла", "крыльев"))
+                                      .arg(wingBoxes.size())
+                                      .arg(placedWingsCount)
+                                      .arg(declineRu(m_markers.size(), "метка", "метки", "меток"))
+                                      .arg(m_markers.size())
+                                      .arg(probNote)
+                                      .arg(reviewNote));
+                                }
+
+              void MainWindow::startBatchAutoMode(const QStringList &filePaths)
+              {
+                  int schemeIdx = m_schemeCombo ? m_schemeCombo->currentIndex() : 4;
+                  if (schemeIdx == 0 || schemeIdx == 1) {
+                      QMessageBox::information(
+                          this,
+                          "Автоматическая пакетная обработка",
+                          "Автоматическая трассировка доступна только для схем на 7 или 8 меток.\n\n"
+                          "Выберите соответствующую схему на панели инструментов и повторите запуск."
+                      );
+                      return;
+                  }
+
+                  // 1. Определяем базовый каталог сохранения (если не задан или не существует — запрашиваем у пользователя)
+                  QString baseSaveDir = m_lastSaveDir;
+                  if (baseSaveDir.isEmpty() || !QDir(baseSaveDir).exists()) {
+                      QString startDir = !m_lastOpenDir.isEmpty() && QDir(m_lastOpenDir).exists()
+                              ? m_lastOpenDir
+                              : QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+                      baseSaveDir = QFileDialog::getExistingDirectory(
+                          this,
+                          "Выберите каталог для сохранения результатов разметки",
+                          startDir,
+                          QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog
+                      );
+                      if (baseSaveDir.isEmpty()) return;
+                      m_lastSaveDir = baseSaveDir;
+                      saveSettings();
+                  }
+
+                  // 2. Отбираем файлы, для которых доступен графический файл изображения
+                  struct BatchAutoItem {
+                      QString sourcePath;
+                      QString imagePath;
+                      QString outFileName;
+                      int schemeIndex = 4;
+                      double dpiX = 0.0;
+                      double dpiY = 0.0;
+                      double scale = 1.0;
+                      bool fitToWindow = true;
+                      int hScroll = 0;
+                      int vScroll = 0;
+                      QVector<QPointF> existingPoints;
+                      SampleImageAdjustments imgAdj;
+                  };
+
+                  auto resolveImagePath = [](const QString &baseDir, QString imgPath) -> QString {
+                      if (imgPath.isEmpty()) return QString();
+                      if (!QFileInfo::exists(imgPath)) {
+                          QString fb = baseDir + "/" + QFileInfo(imgPath).fileName();
+                          if (QFileInfo::exists(fb)) imgPath = fb;
+                      }
+                      if (QFileInfo::exists(imgPath) && !QImageReader::imageFormat(imgPath).isEmpty()) {
+                          return imgPath;
+                      }
+                      return QString();
+                  };
+
+                  QVector<BatchAutoItem> items;
+                  QStringList skippedNames;
+
+                  for (const QString &path : filePaths) {
+                      QFileInfo fi(path);
+                      const QString baseDir = fi.absolutePath();
+                      const QString fileName = fi.fileName();
+
+                      if (path.endsWith(".tps", Qt::CaseInsensitive)) {
+                          skippedNames.append(fileName + " (формат TPS не содержит изображения)");
+                          continue;
+                      }
+
+                      if (path.endsWith(".amp", Qt::CaseInsensitive)) {
+                          QFile f(path);
+                          if (!f.open(QIODevice::ReadOnly)) {
+                              skippedNames.append(fileName + " (ошибка чтения файла)");
+                              continue;
+                          }
+                          QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+                          f.close();
+                          if (!doc.isObject()) {
+                              skippedNames.append(fileName + " (повреждённый JSON)");
+                              continue;
+                          }
+                          QJsonObject root = doc.object();
+                          if (root.value("type").toString() == "merged" || root.contains("pages")) {
+                              skippedNames.append(fileName + " (многостраничный склеенный файл)");
+                              continue;
+                          }
+
+                          QString validImg = resolveImagePath(baseDir, root.value("imagePath").toString());
+                          if (validImg.isEmpty()) {
+                              skippedNames.append(fileName + " (отсутствует файл изображения)");
+                              continue;
+                          }
+
+                          BatchAutoItem it;
+                          it.sourcePath  = path;
+                          it.imagePath   = validImg;
+                          it.outFileName = fileName; // для .amp сохраняем исходное имя
+                          it.schemeIndex = root.value("schemeIndex").toInt(schemeIdx);
+                          if (root.contains("schemeName") && m_schemeCombo) {
+                              int foundIdx = m_schemeCombo->findText(root.value("schemeName").toString());
+                              if (foundIdx != -1) it.schemeIndex = foundIdx;
+                          }
+                          if (it.schemeIndex == 0 || it.schemeIndex == 1) it.schemeIndex = schemeIdx;
+
+                          if (root.contains("view") && root.value("view").isObject()) {
+                              QJsonObject vo = root.value("view").toObject();
+                              it.scale       = vo.value("scale").toDouble(1.0);
+                              it.fitToWindow = vo.value("fitToWindow").toBool(true);
+                              it.hScroll     = vo.value("hScroll").toInt(0);
+                              it.vScroll     = vo.value("vScroll").toInt(0);
+                          }
+                          for (const QJsonValue &mv : root.value("markers").toArray()) {
+                              QJsonObject mo = mv.toObject();
+                              it.existingPoints.append(QPointF(mo.value("x").toDouble(), mo.value("y").toDouble()));
+                          }
+                          items.append(std::move(it));
+                          continue;
+                      }
+
+                      if (path.endsWith(".aek", Qt::CaseInsensitive)) {
+                          QFile f(path);
+                          if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                              skippedNames.append(fileName + " (ошибка чтения AEK)");
+                              continue;
+                          }
+                          QStringList lines;
+                          QTextStream in(&f);
+                          while (!in.atEnd()) lines.append(in.readLine().trimmed());
+                          f.close();
+                          if (lines.size() < 9) {
+                              skippedNames.append(fileName + " (повреждённый файл AEK)");
+                              continue;
+                          }
+
+                          QString validImg = resolveImagePath(baseDir, lines[0]);
+                          if (validImg.isEmpty()) {
+                              skippedNames.append(fileName + " (отсутствует файл изображения)");
+                              continue;
+                          }
+
+                          BatchAutoItem it;
+                          it.sourcePath  = path;
+                          it.imagePath   = validImg;
+                          it.outFileName = fi.completeBaseName() + ".amp"; // для .aek сохраняем базовое имя с расширением .amp
+                          double sc = lines[1].toDouble();
+                          if (sc > 0.0) {
+                              it.scale = sc / 100.0;
+                              it.fitToWindow = false;
+                          }
+                          int wingPts = lines[4].toInt();
+                          bool hasProb = (lines[5].toInt() == 1);
+                          if (wingPts == 7) it.schemeIndex = hasProb ? 3 : 2;
+                          else if (wingPts == 8) it.schemeIndex = hasProb ? 5 : 4;
+                          else it.schemeIndex = schemeIdx;
+
+                          for (int i = 8; i < lines.size(); ++i) {
+                              if (lines[i].isEmpty()) continue;
+                              const QStringList parts = lines[i].split(QRegularExpression(R"(\s+)"), Qt::SkipEmptyParts);
+                              if (parts.size() >= 2) {
+                                  bool okX = false, okY = false;
+                                  double x = parts[0].toDouble(&okX);
+                                  double y = parts[1].toDouble(&okY);
+                                  if (okX && okY) it.existingPoints.append(QPointF(x, y));
+                              }
+                          }
+                          items.append(std::move(it));
+                          continue;
+                      }
+
+                      if (!QImageReader::imageFormat(path).isEmpty()) {
+                          BatchAutoItem it;
+                          it.sourcePath  = path;
+                          it.imagePath   = path;
+                          it.outFileName = fi.completeBaseName() + ".amp"; // для графического файла: <имя файла>.amp
+                          it.schemeIndex = schemeIdx;
+                          items.append(std::move(it));
+                      } else {
+                          skippedNames.append(fileName + " (неподдерживаемый формат)");
+                      }
+                  }
+
+                  if (items.isEmpty()) {
+                      QMessageBox::warning(
+                          this,
+                          "Нет файлов для автообработки",
+                          "Ни один из выбранных файлов не содержит доступного изображения для автоматической расстановки меток."
+                      );
+                      return;
+                  }
+
+                  // 3. Создаём целевую папку: «разметка <полная дата с годом>»
+                  const QString dateStr = QDate::currentDate().toString("dd.MM.yyyy");
+                  QString folderName = QString("разметка %1").arg(dateStr);
+                  QDir parentDir(baseSaveDir);
+                  if (parentDir.exists(folderName)) {
+                      folderName = QString("разметка %1 %2").arg(dateStr, QTime::currentTime().toString("HH-mm-ss"));
+                  }
+                  if (!parentDir.mkpath(folderName)) {
+                      QMessageBox::warning(this, "Ошибка создания папки",
+                                           "Не удалось создать каталог для сохранения:\n" + parentDir.filePath(folderName));
+                      return;
+                  }
+                  const QString outDirPath = parentDir.filePath(folderName);
+
+                  // 4. Фоновая авторазметка всех файлов с прогресс-баром (без отрисовки каждого файла на экране)
+                  QProgressDialog progress("Подготовка к автоматической пакетной обработке...", "Отмена", 0, items.size(), this);
+                  progress.setWindowTitle("Автоматическая пакетная обработка");
+                  progress.setWindowModality(Qt::WindowModal);
+                  progress.setMinimumDuration(0);
+                  progress.setValue(0);
+                  QApplication::processEvents();
+
+                  // Сохраняем текущее состояние холста на случай, если оно было не пустым, чтобы восстановить в конце
+                  QGraphicsPixmapItem *prevPixmapItem = m_pixmapItem;
+                  QImage prevOriginalImage = m_originalImage;
+                  QImage prevGrayImage = m_cachedGrayImage;
+                  SampleImageAdjustments prevImgAdj = m_currentImgAdj;
+                  double prevPxMmX = m_pxPerMmX;
+                  double prevPxMmY = m_pxPerMmY;
+
+                  QGraphicsPixmapItem batchTempPixmap;
+                  m_pixmapItem = &batchTempPixmap;
+
+
+
+                  QStringList savedAmpPaths;
+                  int processedFilesCount = 0;
+                  int totalPlacedSamples = 0;
+                  bool wasCanceled = false;
+                  double reqConfThresh = m_autoConfidenceCombo ? m_autoConfidenceCombo->currentData().toDouble() : 0.90;
+
+                  auto stepForScheme = [](int idx, int &wingPts, bool &hasProb) {
+                      switch (idx) {
+                      case 2: wingPts = 7; hasProb = false; return 7;
+                      case 3: wingPts = 7; hasProb = true;  return 9;
+                      case 4: wingPts = 8; hasProb = false; return 8;
+                      case 5: wingPts = 8; hasProb = true;  return 10;
+                      default: wingPts = 8; hasProb = false; return 8;
+                      }
+                  };
+                  for (int fIdx = 0; fIdx < items.size(); ++fIdx) {
+                      if (progress.wasCanceled()) {
+                          wasCanceled = true;
+                          break;
+                      }
+
+                      BatchAutoItem &it = items[fIdx];
+                      int fileProbsFound = 0;
+                      progress.setLabelText(QString("Обработка файла %1 из %2: %3")
+
+
+                                            .arg(fIdx + 1)
+                                            .arg(items.size())
+                                            .arg(QFileInfo(it.sourcePath).fileName()));
+                      progress.setValue(fIdx);
+                      QApplication::processEvents();
+
+                      QImage rawImg(it.imagePath);
+                      if (rawImg.isNull()) continue;
+                      QImage srcRgb = rawImg.convertToFormat(QImage::Format_RGB32);
+
+                      int wingReq = 8;
+                      bool needProboscis = false;
+                      int step = stepForScheme(it.schemeIndex, wingReq, needProboscis);
+
+                      // Собираем уже существующие полные образцы из .amp / .aek (если файл уже частично размечен)
+                      struct FinalSample {
+                          QPointF anchor;
+                          QVector<QPointF> pts; // все точки образца в координатах изображения (7/8/9/10)
+                      };
+                      QVector<FinalSample> finalSamples;
+
+                      int existingFullGroups = it.existingPoints.size() / step;
+                      for (int g = 0; g < existingFullGroups; ++g) {
+                          FinalSample fs;
+                          fs.pts.reserve(step);
+                          QPointF sum(0.0, 0.0);
+                          for (int k = 0; k < step; ++k) {
+                              QPointF pt = it.existingPoints[g * step + k];
+                              fs.pts.append(pt);
+                              if (k < wingReq) sum += pt;
+                          }
+                          fs.anchor = sum / std::max(1, wingReq);
+                          finalSamples.append(std::move(fs));
+                      }
+
+                      // Подключаем во временный невидимый QGraphicsPixmapItem для работы predictWingFromTwoAnchors / detectSingleProboscisForWing
+                      batchTempPixmap.setPixmap(QPixmap::fromImage(rawImg));
+                      m_originalImage = rawImg;
+                      m_cachedGrayImage = rawImg.convertToFormat(QImage::Format_Grayscale8);
+                      m_currentImgAdj = SampleImageAdjustments();
+
+                      if (rawImg.dotsPerMeterX() > 0 && rawImg.dotsPerMeterY() > 0) {
+                          double dx = rawImg.dotsPerMeterX() * 0.0254;
+                          double dy = rawImg.dotsPerMeterY() * 0.0254;
+                          if (!(qRound(dx) == 96 && qRound(dy) == 96)) {
+                              m_pxPerMmX = dx / 25.4;
+                              m_pxPerMmY = dy / 25.4;
+                          }
+                      }
+
+                      // Нарезаем лист на отдельные крылья и доразмечаем те, которых ещё нет в finalSamples
+                      QVector<QRect> wingBoxes = detectWingCropsFromSheet(srcRgb);
+                      for (const QRect &wbRect : wingBoxes) {
+                          if (progress.wasCanceled()) {
+                              wasCanceled = true;
+                              break;
+                          }
+                          QApplication::processEvents();
+
+                          NormalizedWingCrop normCrop = normalizeAndAlignWingCrop(srcRgb, wbRect);
+                          if (!normCrop.valid) continue;
+
+                          QPolygonF radPolyOrig;
+                          QPointF p1Orig, p2Orig;
+                          if (!findRadialCellBoxInWing(normCrop, radPolyOrig, p1Orig, p2Orig)) continue;
+
+                          // Проверяем, не размечено ли уже это крыло в загруженном .amp/.aek
+                          bool alreadyDigitized = false;
+                          double radSpan = std::max(45.0, std::hypot(p2Orig.x() - p1Orig.x(), p2Orig.y() - p1Orig.y()));
+                          for (const FinalSample &ex : finalSamples) {
+                              if (ex.pts.size() >= 2) {
+                                  double d1 = std::hypot(ex.pts[0].x() - p1Orig.x(), ex.pts[0].y() - p1Orig.y());
+                                  double d2 = std::hypot(ex.pts[1].x() - p2Orig.x(), ex.pts[1].y() - p2Orig.y());
+                                  if (d1 < radSpan * 0.35 && d2 < radSpan * 0.35) {
+                                      alreadyDigitized = true;
+                                      break;
+                                  }
+                              }
+                          }
+                          if (alreadyDigitized) continue;
+
+                          QVector<QPointF> origPts8 = predictWingFromTwoAnchors(p1Orig, p2Orig);
+                          if (origPts8.size() < 8) continue;
+
+                          const double rawLen12 = std::hypot(p2Orig.x() - p1Orig.x(), p2Orig.y() - p1Orig.y());
+                          for (int k = 2; k < 8; ++k) {
+                              const RefinedPoint rp = refineDarkStructure(origPts8[k], WingGeom::kRefineR, rawLen12);
+                              origPts8[k] = rp.imgPos;
+                          }
+
+                          QVector<int> weakSlots;
+                          double wingConf = evaluateWingPlacementConfidence(srcRgb, origPts8, weakSlots);
+                          if (reqConfThresh > 0.01 && wingConf < reqConfThresh) continue;
+
+                          QVector<QPointF> wingSlots;
+                          if (wingReq == 7) {
+                              wingSlots << origPts8[0] << origPts8[1] << origPts8[2]
+                                        << origPts8[4] << origPts8[5] << origPts8[6] << origPts8[7];
+                          } else {
+                              wingSlots = origPts8;
+                          }
+
+                          FinalSample fs;
+                          fs.pts = wingSlots;
+                          QPointF sum(0.0, 0.0);
+                          for (const QPointF &pt : wingSlots) sum += pt;
+                          fs.anchor = sum / std::max<qsizetype>(1, wingSlots.size());
+
+                          if (needProboscis) {
+                              QPointF probStart, probEnd;
+                              int probPx = 0;
+                              if (detectSingleProboscisForWing(origPts8, probStart, probEnd, probPx)) {
+                                  const QPointF probAxis = probEnd - probStart;
+                                  if (std::hypot(probAxis.x(), probAxis.y()) > 1e-6) {
+                                      const RefinedPoint rA = refineProboscisTipImg(probStart, -probAxis,
+                                                                                    WingGeom::kTipSearchMm, rawLen12);
+                                      const RefinedPoint rB = refineProboscisTipImg(probEnd, probAxis,
+                                                                                    WingGeom::kTipSearchMm, rawLen12);
+                                      if (rA.refined) probStart = rA.imgPos;
+                                      if (rB.refined) probEnd   = rB.imgPos;
+                                  }
+                                  fs.pts << probStart << probEnd;
+                                  fileProbsFound++;
+                              }
+                          }
+
+                          finalSamples.append(std::move(fs));
+                      }
+
+                      // Пространственная сортировка образцов (по столбцам слева направо, сверху вниз)
+                      if (finalSamples.size() >= 2) {
+                          double avgSpanX = 0.0;
+                          int spanSamples = 0;
+                          for (const FinalSample &fs : finalSamples) {
+                              double minX = 1e18, maxX = -1e18;
+                              int lim = std::min<int>(wingReq, fs.pts.size());
+                              for (int k = 0; k < lim; ++k) {
+                                  minX = qMin(minX, fs.pts[k].x());
+                                  maxX = qMax(maxX, fs.pts[k].x());
+                              }
+                              if (lim >= 2 && (maxX - minX) > 20.0) {
+                                  avgSpanX += (maxX - minX);
+                                  ++spanSamples;
+                              }
+                          }
+                          double colThresh = (spanSamples > 0)
+                                  ? qMax(180.0, (avgSpanX / spanSamples) * 1.4)
+                                  : 350.0;
+                          std::stable_sort(finalSamples.begin(), finalSamples.end(), [&](const FinalSample &a, const FinalSample &b) {
+                              if (qAbs(a.anchor.x() - b.anchor.x()) > colThresh) {
+                                  return a.anchor.x() < b.anchor.x();
+                              }
+                              return a.anchor.y() < b.anchor.y();
+                          });
+                      }
+
+
+                      // Если на этом листе хоботки не обнаружены — сохраняем файл в схеме без хоботка без прерывания цикла
+                      if (needProboscis && !finalSamples.isEmpty() && fileProbsFound == 0) {
+                          it.schemeIndex = (it.schemeIndex == 3) ? 2 : 4;
+                      }
+
+                      // Формируем JSON-файл .amp и записываем в созданную папку
+                      QJsonObject root;
+
+                      root["version"] = 1;
+                      root["type"] = "single";
+                      root["imagePath"] = it.imagePath;
+                      root["schemeIndex"] = it.schemeIndex;
+                      if (m_schemeCombo && it.schemeIndex >= 0 && it.schemeIndex < m_schemeCombo->count()) {
+                          root["schemeName"] = m_schemeCombo->itemText(it.schemeIndex);
+                      }
+
+                      QJsonObject viewObj;
+                      viewObj["scale"] = it.scale;
+                      viewObj["panOffsetX"] = 0.0;
+                      viewObj["panOffsetY"] = 0.0;
+                      viewObj["fitToWindow"] = it.fitToWindow;
+                      viewObj["hScroll"] = it.hScroll;
+                      viewObj["vScroll"] = it.vScroll;
+                      root["view"] = viewObj;
+
+                      QJsonObject styleObj;
+                      styleObj["radius"] = m_markerRadius;
+                      styleObj["fontSize"] = m_markerFontSize;
+                      styleObj["offsetX"] = m_markerOffsetX;
+                      styleObj["offsetY"] = m_markerOffsetY;
+                      styleObj["shape"] = m_markerShape;
+                      styleObj["penWidth"] = m_markerPenWidth;
+                      styleObj["normalColor"] = m_markerNormalColor.name();
+                      styleObj["selectedColor"] = m_markerSelectedColor.name();
+                      styleObj["normalTextColor"] = m_markerNormalTextColor.name();
+                      styleObj["selectedTextColor"] = m_markerSelectedTextColor.name();
+                      root["markerStyle"] = styleObj;
+
+                      QJsonArray markersArray;
+                      int mNum = 1;
+                      for (const FinalSample &fs : finalSamples) {
+                          for (const QPointF &pt : fs.pts) {
+                              QJsonObject mObj;
+                              mObj["number"] = mNum++;
+                              mObj["x"] = pt.x();
+                              mObj["y"] = pt.y();
+                              markersArray.append(mObj);
+                          }
+                      }
+                      root["markers"] = markersArray;
+
+                      const QString outAmpPath = QDir(outDirPath).filePath(it.outFileName);
+                      QFile outFile(outAmpPath);
+                      if (outFile.open(QIODevice::WriteOnly)) {
+                          outFile.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+                          outFile.close();
+                          savedAmpPaths.append(outAmpPath);
+                          processedFilesCount++;
+                          totalPlacedSamples += finalSamples.size();
+                      }
+                  }
+
+                  // Восстанавливаем указатели сцены перед финальным сообщением
+                  m_pixmapItem = prevPixmapItem;
+                  m_originalImage = prevOriginalImage;
+                  m_cachedGrayImage = prevGrayImage;
+                  m_currentImgAdj = prevImgAdj;
+                  m_pxPerMmX = prevPxMmX;
+                  m_pxPerMmY = prevPxMmY;
+
+
+                  progress.setValue(items.size());
+
+                  auto declineRu = [](int n, const QString &form1, const QString &form24, const QString &form50) -> QString {
+                      int m100 = qAbs(n) % 100;
+                      int m10  = qAbs(n) % 10;
+                      if (m100 >= 11 && m100 <= 19) return form50;
+                      if (m10 == 1) return form1;
+                      if (m10 >= 2 && m10 <= 4) return form24;
+                      return form50;
+                  };
+
+                  const QString fileVerb = (processedFilesCount % 100 != 11 && processedFilesCount % 10 == 1)
+                          ? "обработан" : "обработано";
+                  const QString fileWord = declineRu(processedFilesCount, "файл", "файла", "файлов");
+                  const QString sampWord = declineRu(totalPlacedSamples, "образец", "образца", "образцов");
+
+                  QString summaryMsg = QString("Автоматически %1 %2 %3 (размечено %4: %5).\n\n"
+                                               "Результаты сохранены в папке:\n%6")
+                          .arg(fileVerb)
+                          .arg(processedFilesCount)
+                          .arg(fileWord)
+                          .arg(sampWord)
+                          .arg(totalPlacedSamples)
+                          .arg(QDir::toNativeSeparators(outDirPath));
+
+
+                  if (!skippedNames.isEmpty()) {
+                      summaryMsg += QString("\n\nПропущены файлы без изображения (%1):\n• %2")
+                              .arg(skippedNames.size())
+                              .arg(skippedNames.join("\n• "));
+                  }
+                  if (savedAmpPaths.isEmpty()) {
+                      QMessageBox::information(this, "Автоматическая пакетная обработка завершена", summaryMsg);
+                      return;
+                  }
+
+                  summaryMsg += "\n\nОткрыть сохраненные файлы для просмотра?";
+
+                  QMessageBox msgBox(this);
+                  msgBox.setWindowTitle("Автоматическая пакетная обработка завершена");
+                  msgBox.setIcon(QMessageBox::Information);
+                  msgBox.setText(summaryMsg);
+                  QPushButton *yesBtn = msgBox.addButton("Да", QMessageBox::AcceptRole);
+                  QPushButton *noBtn  = msgBox.addButton("Нет", QMessageBox::RejectRole);
+                  msgBox.setDefaultButton(yesBtn);
+                  msgBox.exec();
+
+                  if (msgBox.clickedButton() == yesBtn) {
+                      if (savedAmpPaths.size() == 1) {
+                          m_batchMode = BatchMode::Single;
+                          loadAmpFromPath(savedAmpPaths.first());
+                      } else {
+                          startSeparateMode(savedAmpPaths);
+                      }
+                  }
+                  Q_UNUSED(noBtn);
+              }
+              void MainWindow::focusOnSample(int localIdx)
+              {
+                  if (!m_pixmapItem || !m_view || localIdx < 0 || localIdx >= m_samples.size()) return;
+
+                  const SampleGroup &grp = m_samples[localIdx];
+                  QVector<QPointF> allPts;
+                  for (MarkerItem *m : grp.wingMarkers) {
+                      if (m) allPts.append(m->pos());
+                  }
+                  for (MarkerItem *m : grp.probMarkers) {
+                      if (m) allPts.append(m->pos());
+                  }
+                  if (allPts.isEmpty()) return;
+
+                  // 1. Собираем полный габаритный прямоугольник образца (крыло + хоботок)
+                  double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18;
+                  for (const QPointF &pt : allPts) {
+                      minX = qMin(minX, pt.x());
+                      maxX = qMax(maxX, pt.x());
+                      minY = qMin(minY, pt.y());
+                      maxY = qMax(maxY, pt.y());
+                  }
+                  if (!grp.wingContour.isEmpty()) {
+                      QRectF wc = grp.wingContour.boundingRect();
+                      minX = qMin(minX, wc.left());  maxX = qMax(maxX, wc.right());
+                      minY = qMin(minY, wc.top());   maxY = qMax(maxY, wc.bottom());
+                  }
+                  if (!grp.probContour.isEmpty()) {
+                      QRectF pc = grp.probContour.boundingRect();
+                      minX = qMin(minX, pc.left());  maxX = qMax(maxX, pc.right());
+                      minY = qMin(minY, pc.top());   maxY = qMax(maxY, pc.bottom());
+                  }
+
+                  QRectF sampleBounds(QPointF(minX, minY), QPointF(maxX, maxY));
+                  double padX = qMax(55.0, sampleBounds.width() * 0.16);
+                  double padY = qMax(55.0, sampleBounds.height() * 0.16);
+                  sampleBounds.adjust(-padX, -padY, padX, padY);
+
+                  // 2. Если лист был открыт целиком («По окну»), автоматически масштабируем под весь образец (включая хоботок)
+                  if (m_fitToWindow && m_view->viewport()) {
+                      QSizeF vpSize = m_view->viewport()->size();
+                      if (!vpSize.isEmpty() && sampleBounds.width() > 10.0 && sampleBounds.height() > 10.0) {
+                          double targetScale = qMin(vpSize.width() / sampleBounds.width(),
+                                                    vpSize.height() / sampleBounds.height());
+                          QRectF imgRect = m_pixmapItem->sceneBoundingRect();
+                          double fitScale = (!imgRect.isEmpty())
+                                  ? qMin(vpSize.width() / imgRect.width(), vpSize.height() / imgRect.height())
+                                  : 0.05;
+                          double minScale = qMin(fitScale, 1.0);
+
+                          m_scale = qBound(minScale, targetScale, 15.0);
+                          m_fitToWindow = false;
+                          applyTransform();
+                          updateZoomActions();
+                          centerOnClamped(sampleBounds.center());
+                          return;
+                      }
+                  }
+
+                  // Если масштаб уже был задан пользователем вручную — просто центрируем образец на экране
+                  m_fitToWindow = false;
+                  centerOnClamped(sampleBounds.center());
+              }
+
+              void MainWindow::applyLoadedFileView(bool hasCustomScale, double customScale,
+                                                   int hScroll, int vScroll, int pageStartSampleIdx)
+              {
+                  if (!m_pixmapItem || !m_view) return;
+
+                  // Вариант 0: Весь лист
+                  if (m_loadViewBehavior == 0 || m_samples.isEmpty()) {
+                      resetZoom();
+                      if (!m_samples.isEmpty()) {
+                          m_isFileLoadSummaryActive = true;
+                          if (m_groupList) {
+                              m_groupList->clearSelection();
+                              m_groupList->setCurrentRow(-1);
+                          }
+                          updateGroupListHighlights();
+                          showLoadedFileSummaryInTopConsole();
+                      } else {
+                          m_isFileLoadSummaryActive = false;
+                          updateTopConsoleIdleStatus();
+                      }
+                      Q_UNUSED(hasCustomScale);
+                      Q_UNUSED(customScale);
+                      Q_UNUSED(hScroll);
+                      Q_UNUSED(vScroll);
+                      Q_UNUSED(pageStartSampleIdx);
+                      return;
+                  }
+
+                  m_isFileLoadSummaryActive = false;
+                  updateGroupListHighlights();
+
+                  // Вариант 1: Первый образец (0), Вариант 2: Последний образец (m_samples.size() - 1)
+
+                  int targetLocalIdx = (m_loadViewBehavior == 1) ? 0 : (m_samples.size() - 1);
+                  int targetRow = pageStartSampleIdx + targetLocalIdx;
+                  if (m_groupList && targetRow >= 0 && targetRow < m_groupList->count()) {
+                      m_groupList->setCurrentRow(targetRow);
+                      m_groupList->scrollToItem(m_groupList->item(targetRow));
+                  }
+
+                  auto getSampleCenterPt = [&](int localIdx, QPointF &outPt) -> bool {
+                      if (localIdx < 0 || localIdx >= m_samples.size()) return false;
+                      const SampleGroup &grp = m_samples[localIdx];
+                      int p6Slot = (grp.wingMarkers.size() == 3) ? 1
+                                 : (grp.wingMarkers.size() == 7) ? 4 : 5;
+                      if (p6Slot < grp.wingMarkers.size() && grp.wingMarkers[p6Slot]) {
+                          outPt = grp.wingMarkers[p6Slot]->pos();
+                          return true;
+                      }
+                      for (MarkerItem *m : grp.wingMarkers) {
+                          if (m) { outPt = m->pos(); return true; }
+                      }
+                      for (MarkerItem *m : grp.probMarkers) {
+                          if (m) { outPt = m->pos(); return true; }
+                      }
+                      return false;
+                  };
+
+                  if (hasCustomScale && customScale > 0.0) {
+                      m_fitToWindow = false;
+                      m_scale = qBound(0.05, customScale, 15.0);
+                      applyTransform();
+                      updateZoomActions();
+
+                      QPointF focusPt;
+                      if (getSampleCenterPt(targetLocalIdx, focusPt)) {
+                          centerOnClamped(focusPt);
+                          QTimer::singleShot(0, this, [this, focusPt, targetLocalIdx]() {
+                              if (m_pixmapItem && m_view) centerOnClamped(focusPt);
+                              updateTopConsoleForSample(targetLocalIdx);
+                              updateCanvasNavButtons();
+                          });
+                      }
+                  } else {
+                      resetZoom();
+                      QTimer::singleShot(0, this, [this, targetLocalIdx]() {
+                          if (m_pixmapItem && targetLocalIdx >= 0 && targetLocalIdx < m_samples.size()) {
+                              focusOnSample(targetLocalIdx);
+                              updateTopConsoleForSample(targetLocalIdx);
+                          }
+                          updateCanvasNavButtons();
+                      });
+                  }
+              }
+
+
+
+              bool MainWindow::detectSingleProboscisForWing(const QVector<QPointF> &wingPts8Scene,
+                                                            QPointF &outStartScene,
+                                                            QPointF &outEndScene,
+                                                            int &outPixels)
+              {
+                  outPixels = 0;
+                  if (!m_pixmapItem || m_originalImage.isNull() || wingPts8Scene.size() < 8) return false;
+
+                  QImage srcRgb = m_pixmapItem->pixmap().toImage().convertToFormat(QImage::Format_RGB32);
+                  const int w = srcRgb.width();
+                  const int h = srcRgb.height();
+                  if (w < 60 || h < 60) return false;
+
+                  // 1. Координаты и базис текущего крыла на исходном снимке
+                  QVector<QPointF> wImg(8);
+                  for (int i = 0; i < 8; ++i) {
+                      wImg[i] = mapSceneToImage(wingPts8Scene[i]);
+                  }
+                  const QPointF p1 = wImg[0];
+                  const QPointF p2 = wImg[1];
+                  const QPointF v12 = p2 - p1;
+                  const double len12 = std::hypot(v12.x(), v12.y());
+                  if (len12 < mmToPx(WingGeom::kMinBaseMm, len12)) return false;
+
+                  const QPointF ex = v12 / len12;
+                  QPointF ey(-ex.y(), ex.x());
+                  if (QPointF::dotProduct(wImg[7] - p1, ey) < 0.0) {
+                      ey = -ey; // ey всегда смотрит от костального края через диск крыла в сторону хоботка
+                  }
+
+                  QPointF wingCenter(0.0, 0.0);
+                  for (int i = 0; i < 8; ++i) wingCenter += wImg[i];
+                  wingCenter /= 8.0;
+
+                  // 2. Карта поглощения хитина (0.65 * B + 0.35 * G) и адаптивный локальный фон листа
+                  std::vector<int> chitin(size_t(w) * h, 0);
+                  std::vector<int> integral(size_t(w + 1) * (h + 1), 0);
+                  std::vector<int> bgSamples;
+                  bgSamples.reserve((w / 4) * (h / 4));
+
+                  for (int y = 0; y < h; ++y) {
+                      const QRgb *line = reinterpret_cast<const QRgb *>(srcRgb.constScanLine(y));
+                      int rowSum = 0;
+                      for (int x = 0; x < w; ++x) {
+                          QRgb px = line[x];
+                          int val = qBound(0, qRound(0.65 * qBlue(px) + 0.35 * qGreen(px)), 255);
+                          chitin[size_t(y) * w + x] = val;
+                          rowSum += val;
+                          integral[size_t(y + 1) * (w + 1) + (x + 1)] = integral[size_t(y) * (w + 1) + (x + 1)] + rowSum;
+                          if ((x & 3) == 0 && (y & 3) == 0) bgSamples.push_back(val);
+                      }
+                  }
+
+                  int sheetBg = 242;
+                  if (!bgSamples.empty()) {
+                      std::sort(bgSamples.begin(), bgSamples.end());
+                      sheetBg = bgSamples[qBound<size_t>(0, (bgSamples.size() * 82) / 100, bgSamples.size() - 1)];
+                  }
+
+                  const int bgR = qBound(24, qRound(len12 * 0.35), 110);
+                  std::vector<uint8_t> wingVeinMask(size_t(w) * h, 0);
+                  std::vector<uint8_t> probCoreMask(size_t(w) * h, 0);
+                  std::vector<uint8_t> probSoftMask(size_t(w) * h, 0);
+
+                  for (int y = 1; y < h - 1; ++y) {
+                      int y1 = std::max(0, y - bgR), y2 = std::min(h - 1, y + bgR);
+                      for (int x = 1; x < w - 1; ++x) {
+                          int x1 = std::max(0, x - bgR), x2 = std::min(w - 1, x + bgR);
+                          int area = (x2 - x1 + 1) * (y2 - y1 + 1);
+                          int sum = integral[size_t(y2 + 1) * (w + 1) + (x2 + 1)]
+                                  - integral[size_t(y1) * (w + 1) + (x2 + 1)]
+                                  - integral[size_t(y2 + 1) * (w + 1) + x1]
+                                  + integral[size_t(y1) * (w + 1) + x1];
+                          int locBg = std::max(sheetBg - 22, sum / area);
+                          int drop = locBg - chitin[size_t(y) * w + x];
+
+                          if (drop >= 14) wingVeinMask[size_t(y) * w + x] = 1;
+                          if (drop >= 30) probCoreMask[size_t(y) * w + x] = 1;
+                          if (drop >= 16) probSoftMask[size_t(y) * w + x] = 1;
+                      }
+                  }
+
+                  // 3. НАХОДИМ ТОЧНУЮ МАСКУ ТЕКУЩЕГО КРЫЛА (заливка жилок прямо из P1..P8 + заливка внутренних ячеек)
+                  std::vector<uint8_t> currentWingMask(size_t(w) * h, 0);
+                  std::vector<int> q;
+                  const int dx8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
+                  const int dy8[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+                  const int seedR = std::max(4, qRound(len12 * 0.05));
+
+                  // Засеваем поиск строго по известным точкам крыла P1..P8
+                  for (int k = 0; k < 8; ++k) {
+                      int cx = qRound(wImg[k].x());
+                      int cy = qRound(wImg[k].y());
+                      for (int dy = -seedR; dy <= seedR; ++dy) {
+                          int ny = cy + dy;
+                          if (ny < 1 || ny >= h - 1) continue;
+                          for (int dx = -seedR; dx <= seedR; ++dx) {
+                              int nx = cx + dx;
+                              if (nx < 1 || nx >= w - 1) continue;
+                              int idx = ny * w + nx;
+                              if (wingVeinMask[idx] && !currentWingMask[idx]) {
+                                  currentWingMask[idx] = 1;
+                                  q.push_back(idx);
+                              }
+                          }
+                      }
+                  }
+
+                  // Выращиваем всю связную сеть жилок текущего крыла (шаг 2 px перешагивает микроразрывы в жилках)
+                  const double maxWingDist = len12 * 1.65;
+                  for (size_t head = 0; head < q.size(); ++head) {
+                      int cur = q[head];
+                      int cx = cur % w, cy = cur / w;
+                      for (int dy = -2; dy <= 2; ++dy) {
+                          int ny = cy + dy;
+                          if (ny < 1 || ny >= h - 1) continue;
+                          for (int dx = -2; dx <= 2; ++dx) {
+                              int nx = cx + dx;
+                              if (nx < 1 || nx >= w - 1) continue;
+                              int nIdx = ny * w + nx;
+                              if (currentWingMask[nIdx] || !wingVeinMask[nIdx]) continue;
+                              if (std::hypot(nx - wingCenter.x(), ny - wingCenter.y()) > maxWingDist) continue;
+                              currentWingMask[nIdx] = 1;
+                              q.push_back(nIdx);
+                          }
+                      }
+                  }
+
+                  // Заполняем внутренние ячейки мембраны крыла и расширяем силуэт на 0.03 * len12 (стираем всю кромку крыла)
+                  if (!q.empty()) {
+                      int wMinX = w, wMaxX = 0, wMinY = h, wMaxY = 0;
+                      for (int idx : q) {
+                          wMinX = std::min(wMinX, idx % w); wMaxX = std::max(wMaxX, idx % w);
+                          wMinY = std::min(wMinY, idx / w); wMaxY = std::max(wMaxY, idx / w);
+                      }
+                      int pad = std::max(6, qRound(len12 * 0.04));
+                      int rx0 = std::max(0, wMinX - pad), rx1 = std::min(w - 1, wMaxX + pad);
+                      int ry0 = std::max(0, wMinY - pad), ry1 = std::min(h - 1, wMaxY + pad);
+                      int rw = rx1 - rx0 + 1, rh = ry1 - ry0 + 1;
+
+                      std::vector<uint8_t> outside(size_t(rw) * rh, 0);
+                      std::vector<int> fq;
+                      const int fdx[4] = { 1, -1, 0, 0 };
+                      const int fdy[4] = { 0, 0, 1, -1 };
+
+                      for (int x = 0; x < rw; ++x) {
+                          if (!currentWingMask[size_t(ry0) * w + (rx0 + x)]) { outside[x] = 1; fq.push_back(x); }
+                          int b = (rh - 1) * rw + x;
+                          if (!currentWingMask[size_t(ry1) * w + (rx0 + x)]) { outside[b] = 1; fq.push_back(b); }
+                      }
+                      for (int y = 0; y < rh; ++y) {
+                          int l = y * rw;
+                          if (!currentWingMask[size_t(ry0 + y) * w + rx0] && !outside[l]) { outside[l] = 1; fq.push_back(l); }
+                          int r = y * rw + (rw - 1);
+                          if (!currentWingMask[size_t(ry0 + y) * w + rx1] && !outside[r]) { outside[r] = 1; fq.push_back(r); }
+                      }
+                      for (size_t head = 0; head < fq.size(); ++head) {
+                          int cur = fq[head];
+                          int lx = cur % rw, ly = cur / rw;
+                          for (int d = 0; d < 4; ++d) {
+                              int nx = lx + fdx[d], ny = ly + fdy[d];
+                              if (nx >= 0 && nx < rw && ny >= 0 && ny < rh) {
+                                  int nIdx = ny * rw + nx;
+                                  if (!outside[nIdx] && !currentWingMask[size_t(ry0 + ny) * w + (rx0 + nx)]) {
+                                      outside[nIdx] = 1;
+                                      fq.push_back(nIdx);
+                                  }
+                              }
+                          }
+                      }
+
+                      int haloR = std::max(3, qRound(len12 * 0.03));
+                      for (int ly = 0; ly < rh; ++ly) {
+                          for (int lx = 0; lx < rw; ++lx) {
+                              if (outside[ly * rw + lx]) continue;
+                              for (int dy = -haloR; dy <= haloR; ++dy) {
+                                  int gy = ry0 + ly + dy;
+                                  if (gy < 0 || gy >= h) continue;
+                                  for (int dx = -haloR; dx <= haloR; ++dx) {
+                                      int gx = rx0 + lx + dx;
+                                      if (gx >= 0 && gx < w) currentWingMask[size_t(gy) * w + gx] = 1;
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  // 4. Вычитаем текущее крыло из карты и собираем все оставшиеся объекты под ним
+                  const int bridgeR = std::max(1, qRound(len12 * 0.008));
+                  std::vector<uint8_t> bridged(size_t(w) * h, 0);
+                  for (int y = bridgeR; y < h - bridgeR; ++y) {
+                      for (int x = bridgeR; x < w - bridgeR; ++x) {
+                          int idx = y * w + x;
+                          if (!probCoreMask[idx] || currentWingMask[idx]) continue;
+                          for (int dy = -bridgeR; dy <= bridgeR; ++dy) {
+                              for (int dx = -bridgeR; dx <= bridgeR; ++dx) {
+                                  int nIdx = (y + dy) * w + (x + dx);
+                                  if (!currentWingMask[nIdx]) bridged[nIdx] = 1;
+                              }
+                          }
+                      }
+                  }
+
+                  struct CandidateObj {
+                      QVector<int> corePixels;
+                      QPointF center;
+                      QPointF axisDir;
+                      double length = 0.0;
+                      double width = 0.0;
+                      double downDist = 0.0;
+                      bool isWing = false;
+                  };
+                  QVector<CandidateObj> candidatesBelow;
+                  std::vector<uint8_t> vis(size_t(w) * h, 0);
+                  std::vector<int> stack;
+                  const double minArea = std::max(80.0, 0.014 * len12 * len12);
+
+
+
+                  for (int y = 2; y < h - 2; ++y) {
+                      for (int x = 2; x < w - 2; ++x) {
+                          int sIdx = y * w + x;
+                          if (!bridged[sIdx] || vis[sIdx]) continue;
+
+                          std::vector<int> comp;
+                          stack.clear();
+                          stack.push_back(sIdx);
+                          vis[sIdx] = 1;
+                          int minX = x, maxX = x, minY = y, maxY = y;
+
+                          while (!stack.empty()) {
+                              int cur = stack.back();
+                              stack.pop_back();
+                              comp.push_back(cur);
+                              int cx = cur % w, cy = cur / w;
+                              minX = std::min(minX, cx); maxX = std::max(maxX, cx);
+                              minY = std::min(minY, cy); maxY = std::max(maxY, cy);
+
+                              for (int d = 0; d < 8; ++d) {
+                                  int nx = cx + dx8[d], ny = cy + dy8[d];
+                                  if (nx >= 1 && nx < w - 1 && ny >= 1 && ny < h - 1) {
+                                      int nIdx = ny * w + nx;
+                                      if (bridged[nIdx] && !vis[nIdx]) {
+                                          vis[nIdx] = 1;
+                                          stack.push_back(nIdx);
+                                      }
+                                  }
+                              }
+                          }
+
+                          if (comp.size() < minArea) continue;
+                          if (minX <= 2 || minY <= 2 || maxX >= w - 3 || maxY >= h - 3) continue;
+
+                          double m00 = comp.size(), m10 = 0.0, m01 = 0.0;
+                          for (int idx : comp) { m10 += (idx % w); m01 += (idx / w); }
+                          double cx = m10 / m00, cy = m01 / m00;
+
+                          // Проверяем, что объект находится ниже крыла (в направлении ey) и в его колонне по X
+                          QPointF rel = QPointF(cx, cy) - wingCenter;
+                          double alongX = QPointF::dotProduct(rel, ex);
+                          double downY  = QPointF::dotProduct(rel, ey);
+                          if (downY <= len12 * 0.15) continue;
+                          if (std::abs(alongX) > len12 * 1.25) continue;
+
+                          double mu20 = 0.0, mu02 = 0.0, mu11 = 0.0;
+                          for (int idx : comp) {
+                              double dx = (idx % w) - cx, dy = (idx / w) - cy;
+                              mu20 += dx * dx; mu02 += dy * dy; mu11 += dx * dy;
+                          }
+                          double theta = 0.5 * std::atan2(2.0 * mu11, mu20 - mu02);
+                          double ux = std::cos(theta), uy = std::sin(theta);
+                          double vx = -uy, vy = ux;
+
+                          double minU = 1e18, maxU = -1e18, minV = 1e18, maxV = -1e18;
+                          for (int idx : comp) {
+                              double dx = (idx % w) - cx, dy = (idx / w) - cy;
+                              double pu = dx * ux + dy * uy, pv = dx * vx + dy * vy;
+                              minU = std::min(minU, pu); maxU = std::max(maxU, pu);
+                              minV = std::min(minV, pv); maxV = std::max(maxV, pv);
+                          }
+
+                          double objLen = maxU - minU;
+                          double objWid = std::max(1.0, maxV - minV);
+                          double aspect = objLen / objWid;
+
+
+                          // Широкий объект — это следующее нижележащее крыло
+                          bool isAnotherWing = (objWid > len12 * 0.34) && (aspect < 3.8);
+                          if (!isAnotherWing && (objLen < len12 * 0.42 || objWid < len12 * 0.035 || aspect < 2.2)) continue;
+
+                          CandidateObj obj;
+                          obj.center   = QPointF(cx, cy);
+                          obj.axisDir  = QPointF(ux, uy);
+                          obj.length   = objLen;
+                          obj.width    = objWid;
+                          obj.downDist = downY;
+                          obj.isWing   = isAnotherWing;
+                          obj.corePixels.reserve(int(comp.size()));
+                          for (int idx : comp) obj.corePixels.append(idx);
+                          candidatesBelow.append(std::move(obj));
+                      }
+                  }
+
+                  if (candidatesBelow.isEmpty()) return false;
+
+                  // 5. Сортируем объекты сверху вниз по расстоянию от текущего крыла:
+                  //    если первым встретилось следующее крыло — значит, у нашего крыла хоботка нет!
+                  std::sort(candidatesBelow.begin(), candidatesBelow.end(),
+                            [](const CandidateObj &a, const CandidateObj &b) { return a.downDist < b.downDist; });
+
+                  if (candidatesBelow.first().isWing) {
+                      return false;
+                  }
+
+                  const CandidateObj &chosen = candidatesBelow.first();
+
+                  // 6. Дотягиваем кончики найденного хоботка по probSoftMask (захватываем тонкую глоссу)
+                  std::vector<uint8_t> grown(size_t(w) * h, 0);
+                  QVector<int> fullPixels;
+                  fullPixels.reserve(chosen.corePixels.size() * 2);
+                  QVector<int> gQueue;
+                  gQueue.reserve(chosen.corePixels.size() * 2);
+
+                  for (int idx : chosen.corePixels) {
+                      if (!grown[idx] && !currentWingMask[idx]) {
+                          grown[idx] = 1;
+                          fullPixels.append(idx);
+                          gQueue.append(idx);
+                      }
+                  }
+
+                  const QPointF dir = chosen.axisDir;
+                  const QPointF norm(-dir.y(), dir.x());
+                  const double maxPerpDist  = std::max(mmToPx(0.22, len12), chosen.width * 0.65);
+                  const double maxAlongDist = chosen.length * 0.85;
+                  const int growRad = std::max(1, qRound(mmToPx(0.025, len12)));
+
+                  for (int head = 0; head < gQueue.size(); ++head) {
+                      int cur = gQueue[head];
+                      int cx = cur % w, cy = cur / w;
+                      for (int dy = -growRad; dy <= growRad; ++dy) {
+                          int ny = cy + dy;
+                          if (ny < 1 || ny >= h - 1) continue;
+                          for (int dx = -growRad; dx <= growRad; ++dx) {
+                              int nx = cx + dx;
+                              if (nx < 1 || nx >= w - 1) continue;
+                              int nIdx = ny * w + nx;
+                              if (grown[nIdx] || !probSoftMask[nIdx] || currentWingMask[nIdx]) continue;
+
+                              double rx = nx - chosen.center.x();
+                              double ry = ny - chosen.center.y();
+                              double u = rx * dir.x() + ry * dir.y();
+                              double v = rx * norm.x() + ry * norm.y();
+                              if (std::abs(v) > maxPerpDist || std::abs(u) > maxAlongDist) continue;
+
+                              grown[nIdx] = 1;
+                              fullPixels.append(nIdx);
+                              gQueue.append(nIdx);
+                          }
+                      }
+                  }
+
+                  outPixels = fullPixels.size();
+
+                  double minU = 1e18, maxU = -1e18;
+                  for (int idx : fullPixels) {
+                      double rx = (idx % w) - chosen.center.x();
+                      double ry = (idx / w) - chosen.center.y();
+                      double u = rx * dir.x() + ry * dir.y();
+                      if (u < minU) minU = u;
+                      if (u > maxU) maxU = u;
+                  }
+
+                  const double span = maxU - minU;
+                  if (span < len12 * 0.40) return false;
+
+                  const double tipBand = qBound(mmToPx(0.06, len12), span * 0.025, mmToPx(0.12, len12));
+                  double sumV1 = 0.0, w1 = 0.0;
+                  double sumV2 = 0.0, w2 = 0.0;
+
+                  for (int idx : fullPixels) {
+                      double rx = (idx % w) - chosen.center.x();
+                      double ry = (idx / w) - chosen.center.y();
+                      double u = rx * dir.x() + ry * dir.y();
+                      double v = rx * norm.x() + ry * norm.y();
+                      double sig = std::max(1.0, double(sheetBg - chitin[idx]));
+
+                      if (u <= minU + tipBand) {
+                          double wt = sig / (1.0 + (u - minU));
+                          sumV1 += v * wt;
+                          w1 += wt;
+                      }
+                      if (u >= maxU - tipBand) {
+                          double wt = sig / (1.0 + (maxU - u));
+                          sumV2 += v * wt;
+                          w2 += wt;
+                      }
+                  }
+
+                  QPointF tipA = chosen.center + dir * minU + norm * ((w1 > 0.0) ? (sumV1 / w1) : 0.0);
+                  QPointF tipB = chosen.center + dir * maxU + norm * ((w2 > 0.0) ? (sumV2 / w2) : 0.0);
+
+                  // Ориентируем P9 (ближе к P1 — основанию крыла) и P10 (ближе к P2 — вершине крыла)
+                  if (QPointF::dotProduct(tipA - p1, ex) > QPointF::dotProduct(tipB - p1, ex)) {
+                      std::swap(tipA, tipB);
+                  }
+
+                  outStartScene = mapImageToScene(tipA);
+                  outEndScene   = mapImageToScene(tipB);
+                  return true;
+              }
+
+              void MainWindow::cleanupOldExecutable()
+              {
+                  const QString oldExePath = QCoreApplication::applicationFilePath() + ".old";
+                  if (QFileInfo::exists(oldExePath)) {
+                      QFile::remove(oldExePath);
+                  }
+                  const QString newExePath = QCoreApplication::applicationFilePath() + ".new";
+                  if (QFileInfo::exists(newExePath)) {
+                      QFile::remove(newExePath);
+                  }
+              }
+
+              void MainWindow::checkForUpdates(bool silent)
+              {
+                  auto *nam = new QNetworkAccessManager(this);
+                  QUrl apiUrl;
+                  apiUrl.setScheme(QStringLiteral("https"));
+                  apiUrl.setHost(QStringLiteral("api.github.com"));
+                  apiUrl.setPath(QStringLiteral("/repos/") + QString::fromLatin1(kGithubRepo) + QStringLiteral("/releases/latest"));
+
+
+                  QNetworkRequest req(apiUrl);
+                  req.setRawHeader("Accept", "application/vnd.github+json");
+                  req.setRawHeader("User-Agent", "AMP-Updater");
+                  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+                  req.setTransferTimeout(30000);
+
+
+                  QNetworkReply *reply = nam->get(req);
+                  connect(reply, &QNetworkReply::finished, this, [this, nam, reply, silent]() {
+                      reply->deleteLater();
+                      nam->deleteLater();
+
+                      const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                      if (httpStatus == 404) {
+                          if (!silent) {
+                              QMessageBox::information(this, "Проверка обновлений",
+                                                       QString("У вас установлена актуальная версия программы (АМП %1).\n"
+                                                               "(Опубликованных обновлений на GitHub пока нет.)")
+                                                       .arg(kAppVersion));
+                          }
+                          return;
+                      }
+
+                      if (reply->error() != QNetworkReply::NoError) {
+                          if (!silent) {
+                              QMessageBox::warning(this, "Проверка обновлений",
+                                                   QString("Не удалось проверить наличие обновлений.\n"
+                                                           "Проверьте подключение к интернету.\n\n"
+                                                           "Код ошибки: %1 (HTTP %2)\n%3")
+                                                   .arg(int(reply->error()))
+                                                   .arg(httpStatus)
+                                                   .arg(reply->errorString()));
+                          }
+                          return;
+                      }
+
+                      const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+                      if (!doc.isObject()) {
+                          if (!silent) {
+                              QMessageBox::warning(this, "Проверка обновлений", "Получен некорректный ответ от сервера GitHub.");
+                          }
+                          return;
+                      }
+
+                      const QJsonObject root = doc.object();
+                      QString tagName = root.value("tag_name").toString().trimmed();
+                      if (tagName.startsWith('v', Qt::CaseInsensitive)) {
+                          tagName.remove(0, 1);
+                      }
+
+                      const QVersionNumber currentVer = QVersionNumber::fromString(QString::fromLatin1(kAppVersion));
+                      const QVersionNumber latestVer  = QVersionNumber::fromString(tagName);
+
+                      if (latestVer.isNull() || latestVer <= currentVer) {
+                          if (!silent) {
+                              QMessageBox::information(this, "Проверка обновлений",
+                                                       QString("У вас установлена актуальная версия программы (АМП %1).")
+                                                       .arg(kAppVersion));
+                          }
+                          return;
+                      }
+
+                      // Ищем .exe файл среди прикреплённых файлов (assets) релиза
+                      QString exeDownloadUrl;
+                      const QJsonArray assets = root.value("assets").toArray();
+                      for (const QJsonValue &val : assets) {
+                          const QJsonObject asset = val.toObject();
+                          const QString assetName = asset.value("name").toString();
+                          if (assetName.endsWith(".exe", Qt::CaseInsensitive)) {
+                              exeDownloadUrl = asset.value("browser_download_url").toString();
+                              break;
+                          }
+                      }
+
+                      if (exeDownloadUrl.isEmpty()) {
+                          if (!silent) {
+                              QMessageBox::warning(this, "Проверка обновлений",
+                                                   QString("Найдена новая версия %1, но исполняемый файл (.exe) ещё не загружен в релиз.")
+                                                   .arg(tagName));
+                          }
+                          return;
+                      }
+
+                      const QString releaseNotes = root.value("body").toString().trimmed();
+                      QString msg = QString("Доступна новая версия программы: <b>АМП %1</b> (текущая: %2).<br><br>"
+                                            "Скачать и установить обновление сейчас?")
+                              .arg(tagName.toHtmlEscaped(), kAppVersion);
+                      if (!releaseNotes.isEmpty()) {
+                          msg += QString("<br><br><b>Что нового:</b><br><pre style='white-space: pre-wrap;'>%1</pre>")
+                                  .arg(releaseNotes.toHtmlEscaped());
+                      }
+
+                      QMessageBox msgBox(this);
+                      msgBox.setWindowTitle("Доступно обновление");
+                      msgBox.setIcon(QMessageBox::Information);
+                      msgBox.setTextFormat(Qt::RichText);
+                      msgBox.setText(msg);
+                      QPushButton *updBtn   = msgBox.addButton("Обновить и перезапустить", QMessageBox::AcceptRole);
+                      QPushButton *laterBtn = msgBox.addButton("Позже", QMessageBox::RejectRole);
+                      msgBox.setDefaultButton(updBtn);
+                      msgBox.exec();
+
+                      if (msgBox.clickedButton() == updBtn) {
+                          downloadAndInstallUpdate(exeDownloadUrl, tagName);
+                      }
+                      Q_UNUSED(laterBtn);
+                  });
+              }
+
+              void MainWindow::downloadAndInstallUpdate(const QString &downloadUrl, const QString &newVersion)
+              {
+                  if (!confirmSaveIfDirty()) return;
+
+                  const QString currentExe = QCoreApplication::applicationFilePath();
+                  const QString newExe     = currentExe + ".new";
+                  const QString oldExe     = currentExe + ".old";
+
+                  QFile::remove(newExe);
+                  auto *outFile = new QFile(newExe, this);
+                  if (!outFile->open(QIODevice::WriteOnly)) {
+                      delete outFile;
+                      QMessageBox::critical(this, "Ошибка обновления",
+                                            "Нет прав на запись в папку программы:\n" + QFileInfo(currentExe).absolutePath());
+                      return;
+                  }
+
+                  auto *progress = new QProgressDialog(QString("Загрузка обновления АМП %1...").arg(newVersion),
+                                                       "Отмена", 0, 100, this);
+                  progress->setWindowTitle("Обновление программы");
+                  progress->setWindowModality(Qt::WindowModal);
+                  progress->setMinimumDuration(0);
+                  progress->setValue(0);
+
+                  auto *nam = new QNetworkAccessManager(this);
+                  QNetworkRequest req{ QUrl(downloadUrl) };
+                  req.setRawHeader("User-Agent", "AMP-Updater");
+                  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+                  QNetworkReply *reply = nam->get(req);
+
+                  connect(reply, &QNetworkReply::readyRead, this, [reply, outFile]() {
+                      outFile->write(reply->readAll());
+                  });
+
+                  connect(reply, &QNetworkReply::downloadProgress, this, [progress](qint64 received, qint64 total) {
+                      if (total > 0) {
+                          progress->setValue(qBound(0, int((received * 100) / total), 100));
+                      }
+                  });
+
+                  connect(progress, &QProgressDialog::canceled, reply, &QNetworkReply::abort);
+
+                  connect(reply, &QNetworkReply::finished, this, [this, nam, reply, outFile, progress, currentExe, newExe, oldExe]() {
+                      progress->close();
+                      progress->deleteLater();
+
+                      const bool aborted = (reply->error() == QNetworkReply::OperationCanceledError);
+                      const bool hasErr  = (reply->error() != QNetworkReply::NoError);
+                      const QString errStr = reply->errorString();
+
+                      outFile->write(reply->readAll());
+                      outFile->flush();
+                      outFile->close();
+                      const qint64 fileSize = outFile->size();
+                      outFile->deleteLater();
+                      reply->deleteLater();
+                      nam->deleteLater();
+
+                      if (aborted || hasErr || fileSize < 100000) {
+                          QFile::remove(newExe);
+                          if (!aborted) {
+                              QMessageBox::critical(this, "Ошибка загрузки",
+                                                    "Не удалось скачать файл обновления:\n" + errStr);
+                          }
+                          return;
+                      }
+
+                      // Подменяем запущенный .exe через переименование
+                      QFile::remove(oldExe);
+                      if (!QFile::rename(currentExe, oldExe)) {
+                          QFile::remove(newExe);
+                          QMessageBox::critical(this, "Ошибка установки",
+                                                "Не удалось переименовать текущий исполняемый файл.\n"
+                                                "Попробуйте запустить программу от имени администратора или переместить её в папку пользователя.");
+                          return;
+                      }
+
+                      if (!QFile::rename(newExe, currentExe)) {
+                          QFile::rename(oldExe, currentExe); // откат
+                          QMessageBox::critical(this, "Ошибка установки",
+                                                "Не удалось установить новый исполняемый файл.");
+                          return;
+                      }
+
+                      clearSessionLock();
+                      saveSettings();
+
+                      if (QProcess::startDetached(currentExe, QStringList())) {
+                          qApp->quit();
+                      } else {
+                          QMessageBox::information(this, "Обновление установлено",
+                                                   "Обновление успешно установлено. Пожалуйста, перезапустите программу вручную.");
+                      }
+                  });
+              }
+

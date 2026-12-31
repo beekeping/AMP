@@ -33,6 +33,8 @@
 #include <QCheckBox>
 #include <QToolButton>
 #include <QTimer>
+#include <QStandardItemModel>
+#include<QProgressDialog>
 
 class MarkerItem : public QGraphicsEllipseItem {
 public:
@@ -138,19 +140,28 @@ struct SampleImageAdjustments {
     }
 };
 
+struct NormPoint {
+    double u = 0.0;
+    double v = 0.0;
+    bool valid = false;
+};
+
 struct SampleGroup {
     QVector<MarkerItem *> wingMarkers; // Слоты крыла (размер 3, 7 или 8; nullptr = удалённая метка)
     QVector<MarkerItem *> probMarkers; // Слоты хоботка (размер 0 или 2; nullptr = удалённая метка)
+    QVector<NormPoint> normPts8;       // Нормализованные координаты узлов крыла относительно базиса P1–P2
+
     QPointF lastWingBadgePos;          // Сохранённая позиция номера крыла при удалении его точек
     bool hasLastWingPos = false;
-    bool hasManualGaps = false;        // true, если с крыла/хоботка удалялись отдельные метки
     QPolygonF wingContour;             // Контур области крыла в координатах сцены
     QPolygonF probContour;             // Контур области хоботка в координатах сцены
-
     QVector<QPointF> predictedWingPts; // Кэш рассчитанных по жилкам координат крыла
     QVector<QPointF> predictedProbPts; // Кэш рассчитанных координат концов хоботка (P9, P10)
     bool predictionTried = false;      // true, если авторасчёт узлов уже выполнялся для текущих P1–P2
     SampleImageAdjustments imgAdj;     // Индивидуальные настройки изображения для образца
+    double autoConfidence = 1.0;       // Достоверность авторазметки крыла (0.0 .. 1.0; 1.0 = ручная / проверено)
+    bool needsManualReview = false;    // true, если достоверность ниже 90% и образец ещё не проверен пользователем
+    QString lowConfidenceHint;         // Пояснение, какие метки требуют проверки
 
     int activeWingCount() const {
         int c = 0;
@@ -256,6 +267,7 @@ struct MergedPageData {
     bool fitToWindow = true;
     int hScroll = 0;
     int vScroll = 0;
+    SampleImageAdjustments imgAdj;
 };
 
 struct SeparateViewState {
@@ -273,7 +285,12 @@ struct UndoSampleState {
     QVector<bool> hasProbPt;
     QPointF lastWingBadgePos;
     bool hasLastWingPos = false;
+    SampleImageAdjustments imgAdj;
+    double autoConfidence = 1.0;
+    bool needsManualReview = false;
+    QString lowConfidenceHint;
 };
+
 
 struct UndoSnapshot {
     int schemeIndex = 4;
@@ -322,6 +339,8 @@ private slots:
     void saveFileAs();
     void showAboutDialog();
     void showHelpDialog();
+    void checkForUpdates(bool silent = false);
+
     void updateTemplateDialog();
     void zoomIn();
     void zoomOut();
@@ -352,9 +371,15 @@ private:
     void loadTpsFromPath(const QString &tpsPath);
     void closeImage();
     bool writeAmpToPath(const QString &savePath);
+    QAction *m_checkUpdatesAct = nullptr;
     QAction *m_aboutAct = nullptr;
     QAction *m_helpAct = nullptr;
     QDialog *m_helpDialog = nullptr;
+    static constexpr const char *kAppVersion = "1.0.0";
+    static constexpr const char *kGithubRepo = "beekeping/AMP";
+    void cleanupOldExecutable();
+    void downloadAndInstallUpdate(const QString &downloadUrl, const QString &newVersion);
+
 
     enum class BreedsEditMode {
         None = 0,
@@ -383,7 +408,7 @@ private:
     bool validateBreedCell(int row, int col, const QString &rawText, double &outVal, QString &outError) const;
     void finishInsertNewBreed(int row);
     void onBreedsCellChanged(int row, int col);
-    void computePendingPredictions();
+
 
 
     AnalysisResult runMorphometricAnalysis(const QVector<QPointF> &points, int schemeIdx,
@@ -409,13 +434,22 @@ private:
     void updateChartsMenuButtons();
 
     // === Блок настройки изображения (модульный, для быстрого отключения) ===
+
     QAction *m_imageAdjustAct = nullptr;
     QAction *m_useSampleImageAdjAct = nullptr;
     QDialog *m_imageAdjustDialog = nullptr;
     QImage m_originalImage;
+
+
     SampleImageAdjustments m_currentImgAdj;
+    SampleImageAdjustments m_lastRenderedColorAdj;
+    SampleImageAdjustments m_pendingImgAdj;
+    QTimer *m_imgAdjDebounceTimer = nullptr;
+    QImage m_previewSmallImage;
     int m_activeSampleForImgAdj = -1;
     bool m_updatingImgAdjUi = false;
+    bool m_isDraggingImgAdjSlider = false;
+
 
     void openImageAdjustDialog();
     void applyImageAdjustments(const SampleImageAdjustments &adj, bool recordToActiveSample = true);
@@ -428,6 +462,27 @@ private:
 
 
 
+    // ---- Метрика скана: единственный источник масштаба ----
+    double mmToPx(double mm, double fallbackLen12Px = 0.0) const;
+
+    // ---- Субпиксельное уточнение точек ----
+    struct RefinedPoint {
+        QPointF imgPos;        // уточнённая позиция в координатах сырого изображения
+        bool refined = false;  // найден ли реальный признак
+        double contrast = 0.0; // мера контраста (уровни сигнала, от DPI не зависит)
+    };
+    RefinedPoint refineDarkStructure(const QPointF &imgPos, double radiusMm, double refLen12Px = 0.0) const;
+    RefinedPoint refineProboscisTipImg(const QPointF &imgTip, const QPointF &outwardDir,
+                                       double searchMm, double refLen12Px = 0.0) const;
+
+    // ---- Нормализованное хранение разметки ----
+    static NormPoint normalizeAgainstBase(const QPointF &p, const QPointF &p1, const QPointF &p2);
+    static QPointF denormalizeAgainstBase(const NormPoint &np, const QPointF &p1, const QPointF &p2);
+
+    bool detectSingleProboscisForWing(const QVector<QPointF> &wingPts8Scene,
+                                      QPointF &outStartScene,
+                                      QPointF &outEndScene,
+                                      int &outPixels);
 
     void updateZoomActions();
     void syncZoomComboText();
@@ -441,19 +496,23 @@ private:
     void applyMarkerSettings();
     void applyEffectiveDpi();
     void autoPlaceFromTwoAnchors(const QPointF &p1, const QPointF &p2);
-    bool findProboscisTips(const QTransform &localToScene, const QTransform &sceneToLocal,
-                           int w, int h, double padTop, double len12,
-                           QPointF &outStart, QPointF &outEnd, int &outPixels);
+    void autoPlaceFromTwoAnchorsRefined(const QPointF &sceneP1, const QPointF &sceneP2);
+
     QVector<QPointF> predictWingFromTwoAnchors(const QPointF &rawP1, const QPointF &rawP2);
+
+
+
     void updateSampleContours();
 
     bool isSampleIncomplete(int sampleIdx) const;
     bool isPointInsideCompletedPart(const QPointF &scenePos, int *outSampleIdx = nullptr) const;
+    void updateHoverContext(const QPointF &scenePos);
+    QPolygonF predictWingZonePolygon(int sampleIdx,
+                                     double padLeft, double padRight,
+                                     double padTop, double padBottom) const;
     bool isPointForbiddenOutsideMarkerZone(const QPointF &scenePos) const;
     bool isPointNearMissingLandmark(const QPointF &scenePos) const;
-    QPolygonF predictWingZonePolygon(int sampleIdx, double padLeft, double padRight, double padTop, double padBottom) const;
-
-    void updateHoverContext(const QPointF &scenePos);
+    void computePendingPredictions();
 
 
     void rebuildMarkerNumbers();
@@ -462,6 +521,7 @@ private:
     void setTopConsoleSections(const QString &left, const QString &center, const QString &right);
     void updateTopConsoleIdleStatus();
     void updateTopConsoleForSample(int sampleIdx = -1);
+    void showLoadedFileSummaryInTopConsole();
     void updateBottomConsoleContext();
 
     void updateGroupListHighlights();
@@ -473,6 +533,9 @@ private:
     void applyCursorStyle(int cursorIdx);
     void populateReadOnlyGroupList(int count);
     void centerOnClamped(const QPointF &scenePos);
+    void focusOnSample(int localIdx);
+    void applyLoadedFileView(bool hasCustomScale, double customScale, int hScroll = 0, int vScroll = 0, int pageStartSampleIdx = 0);
+
 
     void ensureSampleSlots(SampleGroup &grp) const;
     int findBestMissingSlot(int sampleIdx, const QPointF &scenePos, bool &outIsWing) const; 
@@ -480,8 +543,12 @@ private:
     bool confirmSaveIfDirty();//проверка изменений перед закрытием
 
     bool m_keepZoomPointAtEdges = true; // true = удерживать точку под курсором при уменьшении (с полями), false = без пустых полей
-    bool m_highlightMarkerZone = false; // true = менять курсор на прицел со стрелками над узлом неполного крыла (>= 2 меток)
+    bool m_highlightMarkerZone = true; // true = менять курсор на прицел со стрелками над узлом неполного крыла (>= 2 меток)
+    int m_loadViewBehavior = 0;        // 0 = весь лист, 1 = первый образец, 2 = последний образец
+    bool m_isFileLoadSummaryActive = false;
     bool m_hasFirstAnchor = false;
+
+
 
     bool m_autoModeSuppressed = false;
     bool m_cursorOverCompleteSample = false;
@@ -507,6 +574,7 @@ private:
     QSplitter *m_resultsSplitter = nullptr;
     QWidget *m_leftResWidget = nullptr;
     QWidget *m_rightResWidget = nullptr;
+    QLabel *m_resultsTitleLabel = nullptr;
     QByteArray m_savedSplitterState;
     int m_fullscreenResultsTable = 0; // 0 = предпросмотр (обе таблицы), 1 = левая на весь экран, 2 = правая на весь экран
     QTableWidget *m_resizingTable = nullptr;
@@ -523,6 +591,13 @@ private:
     QListWidget *m_groupList = nullptr;
     QComboBox *m_schemeCombo = nullptr;
     QComboBox *m_zoomCombo = nullptr;
+
+    QComboBox *m_traceModeCombo = nullptr;
+    QComboBox *m_autoConfidenceCombo = nullptr;
+    QAction *m_autoConfidenceAct = nullptr;
+    QAction *m_startAutoTraceAct = nullptr;
+
+
     QGraphicsView *m_view = nullptr;
     QGraphicsScene *m_scene = nullptr;
     QGraphicsPixmapItem *m_pixmapItem = nullptr;
@@ -561,6 +636,7 @@ private:
     QAction *m_modeMarkAct = nullptr;
     QAction *m_modePanAct = nullptr;
     QAction *m_modeAutoAct = nullptr;
+    QAction *m_autoScanSheetAct = nullptr;
 
     QAction *m_zoomInAct = nullptr;
     QAction *m_zoomOutAct = nullptr;
@@ -587,7 +663,6 @@ private:
     QString m_lastOpenDir;
     QString m_lastSaveDir;
     double m_scale = 1.0;
-    QPointF m_panOffset = QPointF(0.0, 0.0);
     double m_imageDpiX = 0.0;
     double m_imageDpiY = 0.0;
     double m_pxPerMmX = 0.0;
@@ -607,26 +682,27 @@ private:
     QVector<SampleBadgeItem *> m_probBadges;
     QVector <SampleGroup>m_samples;
     // Параметры вида и положения меток
-    int m_markerRadius = 10;
-    int m_markerFontSize = 14;
-    int m_markerOffsetX = 12;
-    int m_markerOffsetY = -20;
-    int m_markerShape = 0; // 0 = Окружность, 1 = Круг
-    double m_markerPenWidth = 2.0;
-    QColor m_markerNormalColor = Qt::red;
-    QColor m_markerSelectedColor = QColor("#0078D7");
-    QColor m_markerNormalTextColor = Qt::red;
-    QColor m_markerSelectedTextColor = QColor("#0078D7");
+    int m_markerRadius = 2;
+    int m_markerFontSize = 11;
+    int m_markerOffsetX = 8;
+    int m_markerOffsetY = 7;
+    int m_markerShape = 1; // 0 = Окружность, 1 = Круг
+    double m_markerPenWidth = 1.5;
+    QColor m_markerNormalColor = QColor("#192191");
+    QColor m_markerSelectedColor = QColor("#20f919");
+    QColor m_markerNormalTextColor = QColor("#192191");
+    QColor m_markerSelectedTextColor = QColor("#192191");
     // Раздельные настройки нумерации крыльев
     int m_wingBadgeShape = 0;
     int m_wingBadgeRadius = 16;
-    int m_wingBadgeFontSize = 12;
+    int m_wingBadgeFontSize = 16;
     int m_wingBadgeOpacity = 100; // 10..100 %
-    QColor m_wingBadgeFillColor = QColor("#FFD54F");
+    QColor m_wingBadgeFillColor = QColor("#ff7800");
     QColor m_wingBadgeBorderColor = QColor("#222222");
     QColor m_wingBadgeTextColor = QColor("#111111");
     int m_wingBadgeOffsetX = 0;
     int m_wingBadgeOffsetY = 0;
+
     // Раздельные настройки нумерации хоботков
     int m_probBadgeShape = 0;
     int m_probBadgeRadius = 16;
@@ -648,6 +724,7 @@ private:
     QAction *m_calibrateDpiAct = nullptr;
     int m_pendingDpiEstimateMode = 0;
     bool m_suppressDpiPrompt = false;
+    bool m_suppressNoProboscisWarning = false;
     int expectedWingCount() const;
     bool currentSchemeHasProboscis() const;
 
@@ -662,8 +739,9 @@ private:
     int m_persistedLeftHeaderH = 42;
     QVector<int> m_persistedLeftFooterH = { 38, 46, 38, 28, 38, 38 }; // 6 нижних строк
 
-    QVector<int> m_persistedRightColWidths = { 440, 155, 85 };
-    QVector<int> m_persistedRightRowHeights = { 38, 28, 30, 42, 38, 38, 38, 30, 30, 30, 32 };
+    QVector<int> m_persistedRightColWidths = { 359, 129, 62 };
+    QVector<int> m_persistedRightRowHeights = { 38, 36, 47, 42, 38, 38, 38, 30, 30, 30, 32 };
+
 
     void captureResultsLayoutState();
 
@@ -692,10 +770,12 @@ private:
     void loadSeparateInnerPage(int pageIdx);
     void navigateSeparateInnerPage(int delta);
     void syncCurrentInnerPageToSeparateData();
+    bool m_cursorOverMarker = false;
 
     void handleSelectedFiles(const QStringList &filePaths);
     void startMergeMode(const QStringList &filePaths);
     void startSeparateMode(const QStringList &filePaths);
+    void startBatchAutoMode(const QStringList &filePaths);
     void syncCurrentPageToMergedData();
     void loadMergedPage(int pageIdx, int focusGlobalSampleIdx = -1);
     void navigateMergedPage(int delta);
@@ -716,7 +796,7 @@ private:
 
     // Автосохранение и восстановление сеанса
     QTimer *m_autosaveTimer = nullptr;
-    int m_autosaveIntervalSec = 60;
+    int m_autosaveIntervalSec = 10;
     bool m_autosaveDisabled = false;
 
     QString autosaveFilePath() const;
@@ -738,6 +818,35 @@ private:
     void restoreUndoSnapshot(const UndoSnapshot &snap);
     void clearUndoHistory();
     void updateUndoRedoActions();
+
+
+
+    double evaluateWingPlacementConfidence(const QImage &srcRgb,
+                                           const QVector<QPointF> &ptsOrig,
+                                           QVector<int> &outWeakSlots) const;
+
+
+
+    void debugTestRadialAnchorsF6();
+
+    struct NormalizedWingCrop {
+        QImage alignedRgb;          // Выровненный по освещению и повёрнутый горизонтально кроп
+        QImage veinBinary;          // Чистая чёрно-белая карта жилок (0 = фон/плёнка, 255 = жилка)
+        QTransform toOriginal;      // Обратная матрица: из координат alignedRgb -> в координаты исходного скана
+        double sharpness = 0.0;     // Метрика резкости (дисперсия лапласиана)
+        bool valid = false;
+    };
+
+
+    QVector<QRect> detectWingCropsFromSheet(const QImage &srcRgb) const;
+    NormalizedWingCrop normalizeAndAlignWingCrop(const QImage &srcRgb, const QRect &wingRect) const;
+
+    bool findRadialCellBoxInWing(const NormalizedWingCrop &normCrop,
+                                 QPolygonF &outRadialBoxOrig,
+                                 QPointF &outP1Orig,
+                                 QPointF &outP2Orig) const;
+
+
 
 };
 

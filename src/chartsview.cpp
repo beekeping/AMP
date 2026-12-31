@@ -389,7 +389,7 @@ void InteractivePieView::paintEvent(QPaintEvent *event)
             path.lineTo(kneePt);
             path.lineTo(shelfEnd);
             painter.drawPath(path);
-            painter.setBrush(it.slice->color());
+           painter.setBrush(getSliceColor(it.slice));
             painter.drawEllipse(it.anchorPt, 2.6, 2.6);
             painter.setPen(textColor);
             QRectF box = it.isRight
@@ -1808,10 +1808,18 @@ void InteractiveBarView::CylinderChartView::paintEvent(QPaintEvent *event)
     QRectF plotArea = chart()->plotArea();
     if (plotArea.width() < 30.0 || plotArea.height() < 30.0) return;
 
-    int count = m_entries.size();
+    QVector<BarEntry> visibleEntries;
+    visibleEntries.reserve(m_entries.size());
+    for (const BarEntry &e : m_entries) {
+        if (e.value > 0.0) visibleEntries.append(e);
+    }
+    if (visibleEntries.isEmpty()) return;
+
+    int count = visibleEntries.size();
     const double singleBarShare = 0.13;
     double barW = qBound(18.0, plotArea.width() * singleBarShare, 68.0);
     double gap = qBound(8.0, barW * 0.28, 22.0);
+
 
     double totalGroupW = count * barW + (count - 1) * gap;
     if (totalGroupW > plotArea.width() * 0.90) {
@@ -1825,10 +1833,23 @@ void InteractiveBarView::CylinderChartView::paintEvent(QPaintEvent *event)
     double depthX = qBound(10.0, capRy * 1.4, 18.0); // Перспективный сдвиг глубины вправо
     double depthY = qBound(8.0, capRy * 1.15, 15.0); // Перспективный сдвиг глубины вверх
 
-    // Смещаем основание цилиндров чуть вперёд на плоскость 3D-подиума
-    double baseY = plotArea.bottom() + depthY * 0.35;
-    double maxH = qMax(20.0, plotArea.height() - depthY * 0.45);
-    double startX = plotArea.center().x() + depthX * 0.25 - totalGroupW * 0.5;
+    double wallShiftX  = depthX * 0.45;
+    double leftFrontX  = plotArea.left() + 1.0;
+    double leftBackX   = leftFrontX + wallShiftX;
+    double rightBackX  = plotArea.right();
+    double rightFrontX = rightBackX - wallShiftX;
+
+    double slabH     = qBound(5.0, depthY * 0.55, 8.0); // Толщина плиты основания
+    double botFrontY = plotArea.bottom() - slabH;
+    double botBackY  = botFrontY - depthY;
+    double topBackY  = plotArea.top();
+    double topFrontY = topBackY + depthY;
+
+    // Смещаем основание цилиндров на площадку 3D-подиума
+    double baseY  = botFrontY - depthY * 0.20;
+    double maxH   = qMax(20.0, baseY - topFrontY);
+    double innerW = qMax(40.0, rightFrontX - leftFrontX);
+    double startX = leftFrontX + (innerW - totalGroupW) * 0.5;
 
     QPainter painter(viewport());
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -1836,16 +1857,7 @@ void InteractiveBarView::CylinderChartView::paintEvent(QPaintEvent *event)
     // =========================================================================
     // 1. ОБЪЁМНАЯ 3D-ОСЬ (ЛЕВАЯ СТЕНКА ОСИ Y + ПОДИУМ ОСИ X)
     // =========================================================================
-    double leftBackX  = plotArea.left();
-    double rightBackX = plotArea.right();
-    double topBackY   = plotArea.top();
-    double botBackY   = baseY - depthY;
 
-    double leftFrontX  = leftBackX - depthX * 0.45;
-    double rightFrontX = rightBackX - depthX * 0.45;
-    double topFrontY   = topBackY + depthY;
-    double botFrontY   = baseY + depthY * 0.55;
-    double slabH       = qBound(5.0, depthY * 0.55, 8.0); // Толщина плиты основания
 
     // 1.1. Левая боковая перспективная стенка (ось Y)
     {
@@ -1936,8 +1948,8 @@ void InteractiveBarView::CylinderChartView::paintEvent(QPaintEvent *event)
     QColor outlineCol = m_isDark ? QColor("#1E1E24") : QColor("#334155");
 
     for (int i = 0; i < count; ++i) {
-        const BarEntry &item = m_entries[i];
-        if (item.value <= 0.0) continue;
+        const BarEntry &item = visibleEntries[i];
+
         double ratio = qBound(0.0, item.value / 100.0, 1.0);
         double cylH = qMax(3.0, ratio * maxH);
 

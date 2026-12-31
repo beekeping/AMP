@@ -225,10 +225,6 @@ public:
         Bar = 1             // Столбчатая диаграмма
     };
 
-    enum class ScatterGroup {
-        WingOnly = 0,       // DsA/Ci, DsA/Hi, Hi/Ci
-        WithProboscis = 1   // Ci/Dh, DsA/Dh, Hi/Dh
-    };
 
     enum class FullscreenChart {
         None = 0,
@@ -240,10 +236,9 @@ public:
         ScatterHiCi = 6,
         ScatterCiDh = 7,
         ScatterDsaDh = 8,
-        ScatterHiDh = 9,
-        PieActual = 10,
-        PieProbabilistic = 11
+        ScatterHiDh = 9
     };
+
 
     explicit AnalysisChartsWidget(QWidget *parent = nullptr);
 
@@ -309,7 +304,6 @@ private:
     CurveStyle m_curveStyle = CurveStyle::MonotoneSpline;
     BottomViewMode m_bottomMode = BottomViewMode::Composition;
     DiagramStyle m_diagramStyle = DiagramStyle::Pie;
-    ScatterGroup m_scatterGroup = ScatterGroup::WingOnly;
     bool m_proboscisSplitView = false;
     FullscreenChart m_fullscreen = FullscreenChart::None;
 
