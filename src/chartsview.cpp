@@ -2723,10 +2723,13 @@ void FullscreenScatterView::paintEvent(QPaintEvent *event)
     // 3. ИНВЕРТИРОВАННАЯ 3D-ПЛАСТИНА ДОВЕРИТЕЛЬНОГО ИНТЕРВАЛА (95%)
     //    (светло-серебристая в тёмной теме / графитово-тёмная в светлой теме)
     // =========================================================================
-    if (m_ciRect.isValid() && m_ciRect.width() > 0.0 && m_ciRect.height() > 0.0) {
+    if (!m_points.isEmpty() && (m_ciRect.width() >= 0.0 || m_ciRect.height() >= 0.0)) {
         QPointF cBL = mapDataToScreen(m_ciRect.left(), m_ciRect.top());
         QPointF cTR = mapDataToScreen(m_ciRect.right(), m_ciRect.bottom());
         QRectF baseRect = QRectF(cBL, cTR).normalized();
+        if (baseRect.width() < 2.0) baseRect.adjust(-1.0, 0.0, 1.0, 0.0);
+        if (baseRect.height() < 2.0) baseRect.adjust(0.0, -1.0, 0.0, 1.0);
+
 
         // Выносим пластину ДИ вперёд по оси Z относительно призм пород
         double popDx = -zoneDx * 0.75;

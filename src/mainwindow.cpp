@@ -63,6 +63,17 @@
 #include <QNetworkReply>
 #include <QVersionNumber>
 #include <QProcess>
+#include <QPdfWriter>
+#include <QPageSize>
+#include <QPageLayout>
+#include <QPrinter>
+#include <QPrintPreviewDialog>
+#include <QDesktopServices>
+#include <array>
+#include <QPointer>
+#include <QTranslator>
+
+
 
 
 // --- Реализация плашки номера крыла / хоботка SampleBadgeItem ---
@@ -271,7 +282,9 @@ void MarkerItem::setSelectedHighlight(bool selected)
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle("АМП 1.0.0");
+
+    setWindowTitle(QString("АМП %1").arg(kAppVersion));
+
     setMinimumSize(1100, 600);
     resize(1250, 800);
     setAcceptDrops(true);
@@ -591,8 +604,15 @@ void MainWindow::setupTabs()
         lay->addLayout(btnBox);
         dlg.exec();
     });
+    m_exportPdfBtn = new QPushButton("Экспорт в PDF...", m_rightResWidget);
+    m_exportPdfBtn->setCursor(Qt::PointingHandCursor);
+    m_exportPdfBtn->setToolTip("Сформировать и сохранить отчёт в формате PDF (Ctrl+E)");
+    connect(m_exportPdfBtn, &QPushButton::clicked, this, &MainWindow::exportReportToPdf);
+
     rightHeaderLayout->addWidget(titleRight, 1);
+    rightHeaderLayout->addWidget(m_exportPdfBtn, 0);
     rightHeaderLayout->addWidget(kartashevInfoBtn, 0);
+
     m_kartashevTable = new QTableWidget(m_rightResWidget);
     m_kartashevTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_kartashevTable->horizontalHeader()->setVisible(false);
@@ -1357,7 +1377,7 @@ void MainWindow::updateTemplateDialog()
     case 2: resPath = ":/Images/7777.png"; break; // 7 меток без хоботка
     case 3: resPath = ":/Images/777.png";  break; // 7 меток с хоботком
     case 4: resPath = ":/Images/8888.png"; break; // 8 меток без хоботка
-    case 5: resPath = ":/Images/7777.png"; break; // 8 меток с хоботком
+    case 5: resPath = ":/Images/888.png"; break; // 8 меток с хоботком
     default: resPath = ":/Images/8888.png"; break;
     }
 
@@ -1389,7 +1409,13 @@ void MainWindow::setupActions()
     m_saveAsAct->setShortcut(QKeySequence::SaveAs);
     connect(m_saveAsAct, &QAction::triggered, this, &MainWindow::saveFileAs);
 
+    m_exportPdfAct = new QAction("Экспорт отчёта в PDF...", this);
+    m_exportPdfAct->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
+    m_exportPdfAct->setEnabled(false);
+    connect(m_exportPdfAct, &QAction::triggered, this, &MainWindow::exportReportToPdf);
+
     m_undoAct = new QAction(QIcon::fromTheme("edit-undo", style()->standardIcon(QStyle::SP_ArrowBack)), "Отменить", this);
+
     m_undoAct->setShortcut(QKeySequence::Undo);
     m_undoAct->setEnabled(false);
     connect(m_undoAct, &QAction::triggered, this, &MainWindow::undo);
@@ -1609,7 +1635,10 @@ void MainWindow::setupMenuBar()
     fileMenu->addAction(m_saveAct);
     fileMenu->addAction(m_saveAsAct);
     fileMenu->addSeparator();
+    fileMenu->addAction(m_exportPdfAct);
+    fileMenu->addSeparator();
     fileMenu->addAction(m_exitAct);
+
 
 
     QMenu *editMenu = menuBar()->addMenu("Правка");
@@ -3039,7 +3068,8 @@ void MainWindow::loadImageFromPath(const QString &imagePath)
         if (m_toggleGroupListAct && m_toggleGroupListAct->isChecked()) {
             m_groupList->setVisible(true);
         }
-        setWindowTitle("АМП 1.0.0 — " + QFileInfo(imagePath).fileName());
+        setWindowTitle(QString("АМП %1 — %2").arg(kAppVersion, QFileInfo(imagePath).fileName()));
+
         m_view->setStyleSheet("border: none;");
         resetZoom();
         setWorkMode(m_workMode);
@@ -3488,10 +3518,24 @@ void MainWindow::loadAmpFromPath(const QString &ampPath)
 
     if (!m_samples.isEmpty() && m_useSampleImageAdjAct && m_useSampleImageAdjAct->isChecked()) {
         int adjIdx = (m_loadViewBehavior == 1) ? 0 : (m_samples.size() - 1);
-        onSampleSelectedForImageAdj(adjIdx);
+        const SampleImageAdjustments &targetAdj = m_samples[adjIdx].imgAdj;
+        if (!targetAdj.isDefault()) {
+            // Применяем геометрию без повторного сдвига маркеров, так как координаты в .amp уже сохранены в исходной системе
+            QVector<QPointF> rawPositions;
+            rawPositions.reserve(m_markers.size());
+            for (MarkerItem *m : m_markers) rawPositions.append(m ? m->pos() : QPointF());
+            onSampleSelectedForImageAdj(adjIdx);
+            for (int i = 0; i < m_markers.size() && i < rawPositions.size(); ++i) {
+                if (m_markers[i]) m_markers[i]->setPos(mapImageToScene(rawPositions[i]));
+            }
+            updateSampleBadges();
+        } else {
+            m_activeSampleForImgAdj = adjIdx;
+        }
     }
 
     applyLoadedFileView(hasCustomView, savedScale, savedH, savedV, 0);
+
 
     updateBottomConsoleFileStatus(ampPath, imagePath, true);
     if (!m_isFileLoadSummaryActive) {
@@ -3842,7 +3886,8 @@ void MainWindow::closeImage()
     m_pxPerMmY = 0.0;
     m_modeMarkAct->setChecked(true);
     setWorkMode(WorkMode::Mark);
-    setWindowTitle("АМП 1.0.0");
+    setWindowTitle(QString("АМП %1").arg(kAppVersion));
+
     m_scene->setSceneRect(QRectF());
     m_view->resetTransform();
     m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -3967,7 +4012,7 @@ void MainWindow::updateGroupListHighlights()
 void MainWindow::showAboutDialog()
 {
     QDialog dlg(this);
-    dlg.setWindowTitle("О программе — АМП 1.0.0");
+    dlg.setWindowTitle(QString("О программе — АМП %1").arg(kAppVersion));
     dlg.setMinimumSize(650, 480);
 
     auto *rootLay = new QVBoxLayout(&dlg);
@@ -3989,13 +4034,14 @@ void MainWindow::showAboutDialog()
     auto *titleLbl = new QLabel(&dlg);
     titleLbl->setTextFormat(Qt::RichText);
     titleLbl->setOpenExternalLinks(true);
-    titleLbl->setText(
-        "<div style='font-size: 16pt; font-weight: bold;'>АМП 1.0.0</div>"
+    titleLbl->setText(QString(
+        "<div style='font-size: 16pt; font-weight: bold;'>АМП %1</div>"
         "<div style='font-size: 10pt; margin-top: 2px;'>Анализатор Морфометрических Показателей пчёл</div>"
         "<div style='font-size: 9pt; color: #888888; margin-top: 4px;'>"
         "Автор: <b>Корнеев А.Е.</b> • Лицензия: <b>GNU GPL v3.0</b>"
         "</div>"
-    );
+    ).arg(QString::fromLatin1(kAppVersion).toHtmlEscaped()));
+
 
     headerLay->addWidget(logoLbl, 0, Qt::AlignTop);
     headerLay->addWidget(titleLbl, 1, Qt::AlignVCenter);
@@ -7936,7 +7982,11 @@ void MainWindow::updateZoomActions()
             || (m_batchMode == BatchMode::Separate && !m_separateInnerPages.isEmpty()));
     if (m_saveAct)   m_saveAct->setEnabled(canSave);
     if (m_saveAsAct) m_saveAsAct->setEnabled(canSave);
+    bool canExportPdf = m_lastAnalysis.valid && m_lastAnalysis.fullGroups >= 2;
+    if (m_exportPdfAct) m_exportPdfAct->setEnabled(canExportPdf);
+    if (m_exportPdfBtn) m_exportPdfBtn->setEnabled(canExportPdf);
     if (m_exitAct)   m_exitAct->setEnabled(true);
+
 
     // 2. Меню «Правка»
     if (m_undoAct) m_undoAct->setEnabled(canEditCanvas && !m_undoStack.isEmpty());
@@ -11107,10 +11157,20 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
                 m_samples[sampleIdx].probMarkers[slotInSample - wingReq] = marker;
             }
         }
+
         clearUndoHistory();
 
         if (!pg.imgAdj.isDefault()) {
+            QVector<QPointF> rawPositions;
+            rawPositions.reserve(m_markers.size());
+            for (MarkerItem *m : m_markers) rawPositions.append(m ? m->pos() : QPointF());
+
             applyImageAdjustments(pg.imgAdj, false);
+
+            for (int i = 0; i < m_markers.size() && i < rawPositions.size(); ++i) {
+                if (m_markers[i]) m_markers[i]->setPos(mapImageToScene(rawPositions[i]));
+            }
+            updateSampleBadges();
         }
         m_currentMergedPageIdx = pageIdx;
 
@@ -11410,9 +11470,19 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
         clearUndoHistory();
 
         if (!pg.imgAdj.isDefault()) {
+            QVector<QPointF> rawPositions;
+            rawPositions.reserve(m_markers.size());
+            for (MarkerItem *m : m_markers) rawPositions.append(m ? m->pos() : QPointF());
+
             applyImageAdjustments(pg.imgAdj, false);
+
+            for (int i = 0; i < m_markers.size() && i < rawPositions.size(); ++i) {
+                if (m_markers[i]) m_markers[i]->setPos(mapImageToScene(rawPositions[i]));
+            }
+            updateSampleBadges();
         }
         m_currentSeparateInnerIdx = pageIdx;
+
 
         rebuildMarkerNumbers();
         updateGroupList();
@@ -12288,7 +12358,8 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
             }
 
             m_helpDialog = new QDialog(this);
-            m_helpDialog->setWindowTitle("Справка — АМП 1.0.0");
+            m_helpDialog->setWindowTitle(QString("Справка — АМП %1").arg(kAppVersion));
+
             m_helpDialog->resize(880, 620);
             m_helpDialog->setMinimumSize(720, 480);
 
@@ -12296,20 +12367,23 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
             rootLay->setContentsMargins(12, 12, 12, 12);
             rootLay->setSpacing(10);
 
-            // Верхняя панель поиска по разделу
+            // Верхняя панель поиска по всей справке
             auto *searchLay = new QHBoxLayout();
             searchLay->setSpacing(8);
-            auto *searchLbl = new QLabel("Поиск в разделе:", m_helpDialog);
+            auto *searchLbl = new QLabel("Поиск по справке:", m_helpDialog);
             auto *searchEdit = new QLineEdit(m_helpDialog);
             searchEdit->setPlaceholderText("Введите слово или клавишу (например: P1, DPI, Ctrl, Карташев)...");
             searchEdit->setClearButtonEnabled(true);
             auto *findNextBtn = new QPushButton("Найти далее", m_helpDialog);
+            findNextBtn->setDefault(true);
+            findNextBtn->setAutoDefault(true);
             findNextBtn->setCursor(Qt::PointingHandCursor);
 
             searchLay->addWidget(searchLbl);
             searchLay->addWidget(searchEdit, 1);
             searchLay->addWidget(findNextBtn);
             rootLay->addLayout(searchLay);
+
 
             // Основная рабочая область: оглавление слева + текст справа
             auto *splitter = new QSplitter(Qt::Horizontal, m_helpDialog);
@@ -12462,34 +12536,81 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
                 "<tr><td><b>↑ / ↓</b></td><td>Переключение между листами многостраничного файла в раздельном режиме</td></tr>"
                 "</table>"
             };
+            auto *suppressAutoFind = new bool(false);
 
-            connect(tocList, &QListWidget::currentRowChanged, m_helpDialog, [browser, pagesHtml, searchEdit](int row) {
+            connect(tocList, &QListWidget::currentRowChanged, m_helpDialog, [browser, pagesHtml, searchEdit, suppressAutoFind](int row) {
                 if (row < 0 || row >= pagesHtml.size()) return;
                 browser->setHtml(pagesHtml[row]);
                 browser->document()->setTextWidth(browser->viewport()->width());
-                if (!searchEdit->text().isEmpty()) {
+                if (!(*suppressAutoFind) && !searchEdit->text().isEmpty()) {
                     browser->find(searchEdit->text());
                 }
             });
 
-            auto doSearch = [browser, searchEdit]() {
-                const QString query = searchEdit->text();
-                if (query.isEmpty()) return;
-                if (!browser->find(query)) {
-                    QTextCursor cursor = browser->textCursor();
-                    cursor.movePosition(QTextCursor::Start);
-                    browser->setTextCursor(cursor);
-                    browser->find(query);
+            auto doSearch = [tocList, browser, pagesHtml, searchEdit, suppressAutoFind]() {
+                const QString query = searchEdit->text().trimmed();
+                if (query.isEmpty() || pagesHtml.isEmpty()) return;
+
+                // 1. Ищем следующее вхождение в текущем открытом разделе
+                if (browser->find(query)) {
+                    return;
+                }
+
+                // 2. Если в текущем разделе больше нет совпадений — перебираем остальные разделы по кругу
+                int totalPages = pagesHtml.size();
+                int startRow = qMax(0, tocList->currentRow());
+                for (int offset = 1; offset <= totalPages; ++offset) {
+                    int targetRow = (startRow + offset) % totalPages;
+                    QTextDocument probeDoc;
+                    probeDoc.setHtml(pagesHtml[targetRow]);
+                    if (!probeDoc.find(query).isNull()) {
+                        if (targetRow != startRow) {
+                            *suppressAutoFind = true;
+                            tocList->setCurrentRow(targetRow);
+                            *suppressAutoFind = false;
+                        }
+                        QTextCursor cursor = browser->textCursor();
+                        cursor.movePosition(QTextCursor::Start);
+                        browser->setTextCursor(cursor);
+                        browser->find(query);
+                        return;
+                    }
                 }
             };
 
             connect(findNextBtn, &QPushButton::clicked, m_helpDialog, doSearch);
             connect(searchEdit, &QLineEdit::returnPressed, m_helpDialog, doSearch);
 
+            // Перехват нажатия Enter / Return в любом месте открытого окна справки
+            class HelpEnterFilter : public QObject {
+            public:
+                std::function<void()> onEnter;
+                explicit HelpEnterFilter(QObject *parent) : QObject(parent) {}
+            protected:
+                bool eventFilter(QObject *obj, QEvent *ev) override {
+                    if (ev->type() == QEvent::KeyPress) {
+                        auto *ke = static_cast<QKeyEvent *>(ev);
+                        if (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) {
+                            if (onEnter) onEnter();
+                            return true;
+                        }
+                    }
+                    return QObject::eventFilter(obj, ev);
+                }
+            };
+
+            auto *enterFilter = new HelpEnterFilter(m_helpDialog);
+            enterFilter->onEnter = doSearch;
+            m_helpDialog->installEventFilter(enterFilter);
+            searchEdit->installEventFilter(enterFilter);
+            tocList->installEventFilter(enterFilter);
+            browser->installEventFilter(enterFilter);
+
             auto *btnLay = new QHBoxLayout();
             btnLay->addStretch();
             auto *closeBtn = new QPushButton("Закрыть", m_helpDialog);
-            closeBtn->setDefault(true);
+            closeBtn->setAutoDefault(false);
+            closeBtn->setDefault(false);
             closeBtn->setMinimumWidth(115);
             closeBtn->setMinimumHeight(30);
             closeBtn->setCursor(Qt::PointingHandCursor);
@@ -12498,6 +12619,9 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
             rootLay->addLayout(btnLay);
 
             tocList->setCurrentRow(0);
+            searchEdit->setFocus();
+
+
             m_helpDialog->show();
             QTimer::singleShot(0, m_helpDialog, [browser]() {
                 if (browser && browser->viewport()) {
@@ -16064,9 +16188,11 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
 
 
                   QNetworkReply *reply = nam->get(req);
+                  connect(this, &QObject::destroyed, reply, &QNetworkReply::abort);
                   connect(reply, &QNetworkReply::finished, this, [this, nam, reply, silent]() {
                       reply->deleteLater();
                       nam->deleteLater();
+
 
                       const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                       if (httpStatus == 404) {
@@ -16261,4 +16387,1440 @@ bool MainWindow::parseFileForMerge(const QString &filePath, MergedPageData &outP
                       }
                   });
               }
+
+              // ============================================================================
+              // МОДУЛЬ ЭКСПОРТА ОТЧЁТОВ В PDF С ПРЕДВАРИТЕЛЬНЫМ ПРОСМОТРОМ
+              // ============================================================================
+
+              QString MainWindow::buildReportSourceDescription() const
+              {
+                  if (m_batchMode == BatchMode::Merge && !m_mergedPages.isEmpty()) {
+                      QStringList names;
+                      for (const MergedPageData &pg : m_mergedPages) {
+                          const QString p = pg.sourcePath.isEmpty() ? pg.imagePath : pg.sourcePath;
+                          if (!p.isEmpty()) names << QFileInfo(p).fileName();
+                      }
+                      names.removeDuplicates();
+                      if (names.size() <= 3) {
+                          return QString("Склейка (%1 шт.): %2").arg(m_mergedPages.size()).arg(names.join(", "));
+                      }
+                      return QString("Склейка файлов (%1 листов): %2, %3 и др.")
+                              .arg(m_mergedPages.size()).arg(names[0], names[1]);
+                  }
+                  if (!m_currentOpenedFilePath.isEmpty()) {
+                      return QFileInfo(m_currentOpenedFilePath).fileName();
+                  }
+                  if (!m_currentImagePath.isEmpty()) {
+                      return QFileInfo(m_currentImagePath).fileName();
+                  }
+                  return "Текущий проект";
+              }
+
+              void MainWindow::exportReportToPdf()
+              {
+                  if (!m_lastAnalysis.valid || m_lastAnalysis.fullGroups < 2) {
+                      QMessageBox::information(
+                          this,
+                          "Экспорт отчёта в PDF",
+                          "Для формирования отчёта необходимо минимум 2 полных размеченных образца.\n"
+                          "Выполните разметку и нажмите «Начать анализ» (F5)."
+                      );
+                      return;
+                  }
+
+                  const QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+                  QDir().mkpath(configDir);
+                  QSettings settings(configDir + "/settings.ini", QSettings::IniFormat);
+
+                  PdfReportOptions opts;
+                  opts.noteText       = settings.value("PdfReport/NoteText", "").toString();
+                  opts.operatorName   = settings.value("PdfReport/OperatorName", "").toString();
+                  opts.includeSummary = settings.value("PdfReport/IncludeSummary", true).toBool();
+                  opts.includeCharts  = settings.value("PdfReport/IncludeCharts", true).toBool();
+                  opts.includeBreeds  = settings.value("PdfReport/IncludeBreeds", false).toBool();
+                  opts.includeSamples = settings.value("PdfReport/IncludeSamples", true).toBool();
+                  opts.openAfterSave  = settings.value("PdfReport/OpenAfterSave", true).toBool();
+
+                  QDialog dlg(this);
+                  dlg.setWindowTitle("Настройка экспорта отчёта в PDF");
+                  dlg.setMinimumWidth(520);
+
+                  auto *rootLay = new QVBoxLayout(&dlg);
+                  rootLay->setContentsMargins(16, 16, 16, 14);
+                  rootLay->setSpacing(12);
+
+                  // 1. Сведения о пробе и операторе
+                  auto *metaGroup = new QGroupBox("Сведения для протокола", &dlg);
+                  auto *metaGrid = new QGridLayout(metaGroup);
+                  metaGrid->setSpacing(8);
+
+                  auto *noteEdit = new QLineEdit(opts.noteText, metaGroup);
+                  noteEdit->setPlaceholderText("Например: Пасека №2, семья №14 (выводная)");
+                  noteEdit->setClearButtonEnabled(true);
+
+                  auto *operEdit = new QLineEdit(opts.operatorName, metaGroup);
+                  operEdit->setPlaceholderText("Фамилия И.О. оператора / селекционера");
+                  operEdit->setClearButtonEnabled(true);
+
+                  metaGrid->addWidget(new QLabel("Примечание / Семья:", metaGroup), 0, 0);
+                  metaGrid->addWidget(noteEdit, 0, 1);
+                  metaGrid->addWidget(new QLabel("Оператор (подпись):", metaGroup), 1, 0);
+                  metaGrid->addWidget(operEdit, 1, 1);
+                  rootLay->addWidget(metaGroup);
+
+                  // 2. Выбор разделов отчёта
+                  auto *secGroup = new QGroupBox("Включить разделы в отчёт", &dlg);
+                  auto *secLay = new QVBoxLayout(secGroup);
+                  secLay->setSpacing(7);
+
+                  auto *chkSummary = new QCheckBox("Сводный паспорт пробы и оценка по методике А. Карташева", secGroup);
+                  chkSummary->setChecked(opts.includeSummary);
+
+                  auto *chkCharts = new QCheckBox("Векторные графики распределений, породного состава и рассеяния", secGroup);
+                  chkCharts->setChecked(opts.includeCharts);
+
+                  auto *chkBreeds = new QCheckBox("Справочная таблица используемых эталонов пород", secGroup);
+                  chkBreeds->setChecked(opts.includeBreeds);
+
+                  auto *chkSamples = new QCheckBox(
+                      QString("Ведомость индивидуальных промеров всех образцов (%1 шт.)").arg(m_lastAnalysis.fullGroups),
+                      secGroup
+                  );
+
+                  chkSamples->setChecked(opts.includeSamples);
+
+                  secLay->addWidget(chkSummary);
+                  secLay->addWidget(chkCharts);
+                  secLay->addWidget(chkBreeds);
+                  secLay->addWidget(chkSamples);
+                  rootLay->addWidget(secGroup);
+
+                  // 3. Дополнительные параметры
+                  auto *chkOpenAfter = new QCheckBox("Открыть PDF-файл после сохранения", &dlg);
+                  chkOpenAfter->setChecked(opts.openAfterSave);
+                  rootLay->addWidget(chkOpenAfter);
+
+                  // 4. Кнопки управления
+                  auto *btnLay = new QHBoxLayout();
+                  btnLay->setSpacing(10);
+
+                  auto *previewBtn = new QPushButton("Показать отчёт...", &dlg);
+                  previewBtn->setMinimumHeight(30);
+                  previewBtn->setCursor(Qt::PointingHandCursor);
+                  previewBtn->setToolTip("Предварительный просмотр сформированного отчёта перед сохранением");
+
+                  auto *savePdfBtn = new QPushButton("Сохранить в PDF...", &dlg);
+                  savePdfBtn->setDefault(true);
+                  savePdfBtn->setMinimumHeight(30);
+                  savePdfBtn->setCursor(Qt::PointingHandCursor);
+
+                  auto *cancelBtn = new QPushButton("Отмена", &dlg);
+                  cancelBtn->setMinimumHeight(30);
+                  cancelBtn->setCursor(Qt::PointingHandCursor);
+
+                  btnLay->addWidget(previewBtn);
+                  btnLay->addStretch();
+                  btnLay->addWidget(savePdfBtn);
+                  btnLay->addWidget(cancelBtn);
+                  rootLay->addLayout(btnLay);
+
+                  auto collectOptions = [&]() -> PdfReportOptions {
+                      PdfReportOptions cur;
+                      cur.noteText       = noteEdit->text().trimmed();
+                      cur.operatorName   = operEdit->text().trimmed();
+                      cur.includeSummary = chkSummary->isChecked();
+                      cur.includeCharts  = chkCharts->isChecked();
+                      cur.includeBreeds  = chkBreeds->isChecked();
+                      cur.includeSamples = chkSamples->isChecked();
+                      cur.openAfterSave  = chkOpenAfter->isChecked();
+                      return cur;
+                  };
+
+                  auto hasAnySection = [](const PdfReportOptions &o) -> bool {
+                      return o.includeSummary || o.includeCharts || o.includeBreeds || o.includeSamples;
+                  };
+
+                  auto persistOptions = [&](const PdfReportOptions &o) {
+                      settings.setValue("PdfReport/NoteText", o.noteText);
+                      settings.setValue("PdfReport/OperatorName", o.operatorName);
+                      settings.setValue("PdfReport/IncludeSummary", o.includeSummary);
+                      settings.setValue("PdfReport/IncludeCharts", o.includeCharts);
+                      settings.setValue("PdfReport/IncludeBreeds", o.includeBreeds);
+                      settings.setValue("PdfReport/IncludeSamples", o.includeSamples);
+                      settings.setValue("PdfReport/OpenAfterSave", o.openAfterSave);
+                  };
+
+                  // Кнопка «Показать отчёт...» — открывает встроенный предпросмотр страниц А4
+                  connect(previewBtn, &QPushButton::clicked, &dlg, [&]() {
+                      PdfReportOptions cur = collectOptions();
+                      if (!hasAnySection(cur)) {
+                          QMessageBox::warning(&dlg, "Не выбраны разделы", "Выберите хотя бы один раздел для формирования отчёта.");
+                          return;
+                      }
+                      persistOptions(cur);
+
+                      QPrinter printer(QPrinter::HighResolution);
+                      printer.setPageSize(QPageSize(QPageSize::A4));
+                      printer.setPageOrientation(QPageLayout::Portrait);
+                      printer.setFullPage(true);
+
+                      QPrintPreviewDialog previewDlg(&printer, &dlg);
+                      previewDlg.setWindowTitle("Предварительный просмотр отчёта");
+                      previewDlg.resize(980, 760);
+
+                      // Заменяем неработающий QComboBox масштаба на QLabel-индикатор текущего масштаба
+                      if (QToolBar *tb = previewDlg.findChild<QToolBar *>()) {
+                          for (QAction *act : tb->actions()) {
+                              if (auto *zoomCb = qobject_cast<QComboBox *>(tb->widgetForAction(act))) {
+                                  auto *zoomLbl = new QLabel(zoomCb->currentText(), tb);
+                                  zoomLbl->setMinimumWidth(54);
+                                  zoomLbl->setAlignment(Qt::AlignCenter);
+                                  zoomLbl->setToolTip("Текущий масштаб предварительного просмотра");
+                                  zoomLbl->setStyleSheet(
+                                      "QLabel { padding: 2px 6px; border: 1px solid rgba(128,128,128,0.45); "
+                                      "border-radius: 3px; font-weight: bold; }"
+                                  );
+
+                                  tb->insertWidget(act, zoomLbl);
+                                  tb->removeAction(act);
+                                  zoomCb->hide();
+
+                                  // Синхронизируем текст QLabel при изменении масштаба кнопками +/- или подгона страницы
+                                  auto *syncTimer = new QTimer(&previewDlg);
+                                  syncTimer->setInterval(120);
+                                  connect(syncTimer, &QTimer::timeout, &previewDlg, [zoomLbl, zoomCb]() {
+                                      if (zoomLbl && zoomCb) {
+                                          QString txt = zoomCb->currentText().trimmed();
+                                          if (!txt.isEmpty() && zoomLbl->text() != txt) {
+                                              zoomLbl->setText(txt);
+                                          }
+                                      }
+                                  });
+                                  syncTimer->start();
+                                  break;
+                              }
+                          }
+                      }
+
+                      class PageSetupQtTranslator : public QTranslator {
+                      public:
+                          using QTranslator::QTranslator;
+                          QString translate(const char *context, const char *sourceText, const char *disambiguation = nullptr, int n = -1) const override {
+                              Q_UNUSED(context);
+                              Q_UNUSED(disambiguation);
+                              Q_UNUSED(n);
+                              QString clean = QString::fromUtf8(sourceText);
+                              clean.remove('&');
+                              if (clean.startsWith("Pages per sheet", Qt::CaseInsensitive)) return "Страниц на листе:";
+                              if (clean.startsWith("Page order", Qt::CaseInsensitive))      return "Порядок страниц:";
+                              if (clean == "Left to right, top to bottom") return "Слева направо, сверху вниз";
+                              if (clean == "Left to right, bottom to top") return "Слева направо, снизу вверх";
+                              if (clean == "Right to left, top to bottom") return "Справа налево, сверху вниз";
+                              if (clean == "Right to left, bottom to top") return "Справа налево, снизу вверх";
+                              if (clean == "Top to bottom, left to right") return "Сверху вниз, слева направо";
+                              if (clean == "Top to bottom, right to left") return "Сверху вниз, справа налево";
+                              if (clean == "Bottom to top, left to right") return "Снизу вверх, слева направо";
+                              if (clean == "Bottom to top, right to left") return "Снизу вверх, справа налево";
+                              return QString();
+                          }
+                      };
+
+                      class PageSetupRuTranslator : public QObject {
+                      public:
+                          explicit PageSetupRuTranslator(QObject *parent) : QObject(parent) {}
+                          static void translateDialogWidgets(QWidget *w) {
+                              if (!w) return;
+                              for (QLabel *lbl : w->findChildren<QLabel *>()) {
+                                  QString t = lbl->text().remove('&');
+                                  if (t.contains("Pages per sheet", Qt::CaseInsensitive)) {
+                                      lbl->setText("Страниц на листе:");
+                                  } else if (t.contains("Page order", Qt::CaseInsensitive)) {
+                                      lbl->setText("Порядок страниц:");
+                                  }
+                              }
+                              for (QGroupBox *gb : w->findChildren<QGroupBox *>()) {
+                                  QString t = gb->title().remove('&');
+                                  if (t.contains("Pages per sheet", Qt::CaseInsensitive)) {
+                                      gb->setTitle("Страниц на листе");
+                                  } else if (t.contains("Page order", Qt::CaseInsensitive)) {
+                                      gb->setTitle("Порядок страниц");
+                                  }
+                              }
+                              for (QComboBox *cb : w->findChildren<QComboBox *>()) {
+                                  for (int i = 0; i < cb->count(); ++i) {
+                                      QString it = cb->itemText(i);
+                                      if (it == "Left to right, top to bottom")      cb->setItemText(i, "Слева направо, сверху вниз");
+                                      else if (it == "Left to right, bottom to top") cb->setItemText(i, "Слева направо, снизу вверх");
+                                      else if (it == "Right to left, top to bottom") cb->setItemText(i, "Справа налево, сверху вниз");
+                                      else if (it == "Right to left, bottom to top") cb->setItemText(i, "Справа налево, снизу вверх");
+                                      else if (it == "Top to bottom, left to right") cb->setItemText(i, "Сверху вниз, слева направо");
+                                      else if (it == "Top to bottom, right to left") cb->setItemText(i, "Сверху вниз, справа налево");
+                                      else if (it == "Bottom to top, left to right") cb->setItemText(i, "Снизу вверх, слева направо");
+                                      else if (it == "Bottom to top, right to left") cb->setItemText(i, "Снизу вверх, справа налево");
+                                  }
+                              }
+                          }
+                      protected:
+                          bool eventFilter(QObject *obj, QEvent *ev) override {
+                              if (ev->type() == QEvent::Show || ev->type() == QEvent::WindowActivate) {
+                                  if (auto *w = qobject_cast<QWidget *>(obj)) {
+                                      if (w->isWindow()) {
+                                          QPointer<QWidget> wp(w);
+                                          translateDialogWidgets(w);
+                                          QTimer::singleShot(0, this, [wp]() { translateDialogWidgets(wp); });
+                                          QTimer::singleShot(40, this, [wp]() { translateDialogWidgets(wp); });
+                                      }
+                                  }
+                              }
+                              return QObject::eventFilter(obj, ev);
+                          }
+                      };
+
+                      PageSetupQtTranslator qtTr;
+                      qApp->installTranslator(&qtTr);
+
+                      auto *ruTranslator = new PageSetupRuTranslator(&previewDlg);
+                      qApp->installEventFilter(ruTranslator);
+
+                      connect(&previewDlg, &QPrintPreviewDialog::paintRequested, &dlg, [this, cur](QPrinter *pr) {
+                          renderPdfReport(pr, cur);
+                      });
+
+                      previewDlg.exec();
+                      qApp->removeEventFilter(ruTranslator);
+                      qApp->removeTranslator(&qtTr);
+
+
+
+
+                  });
+
+                  connect(savePdfBtn, &QPushButton::clicked, &dlg, [&]() {
+                      PdfReportOptions cur = collectOptions();
+                      if (!hasAnySection(cur)) {
+                          QMessageBox::warning(&dlg, "Не выбраны разделы", "Выберите хотя бы один раздел для сохранения отчёта.");
+                          return;
+                      }
+                      opts = cur;
+                      persistOptions(opts);
+                      dlg.accept();
+                  });
+
+                  connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+                  if (dlg.exec() != QDialog::Accepted) return;
+
+                  // Выбор имени и пути файла PDF
+                  QString baseName = "Отчет_АМП";
+                  if (!m_currentOpenedFilePath.isEmpty()) {
+                      baseName = QFileInfo(m_currentOpenedFilePath).completeBaseName() + "_отчет";
+                  } else if (!m_currentImagePath.isEmpty()) {
+                      baseName = QFileInfo(m_currentImagePath).completeBaseName() + "_отчет";
+                  }
+
+                  const QString defaultPath = QDir(m_lastSaveDir).filePath(baseName + ".pdf");
+                  QFileDialog fileDlg(this, "Сохранить отчёт в PDF", defaultPath);
+                  fileDlg.setOption(QFileDialog::DontUseNativeDialog, true);
+                  fileDlg.setAcceptMode(QFileDialog::AcceptSave);
+                  fileDlg.setDefaultSuffix("pdf");
+                  fileDlg.setNameFilter("Документы PDF (*.pdf);;Все файлы (*)");
+                  fileDlg.setLabelText(QFileDialog::LookIn, "Папка:");
+                  fileDlg.setLabelText(QFileDialog::FileName, "Имя файла:");
+                  fileDlg.setLabelText(QFileDialog::FileType, "Тип файлов:");
+                  fileDlg.setLabelText(QFileDialog::Accept, "Сохранить");
+                  fileDlg.setLabelText(QFileDialog::Reject, "Отмена");
+
+                  if (fileDlg.exec() != QDialog::Accepted) return;
+                  const QStringList selFiles = fileDlg.selectedFiles();
+                  if (selFiles.isEmpty()) return;
+
+                  QString pdfPath = selFiles.first();
+                  if (!pdfPath.endsWith(".pdf", Qt::CaseInsensitive)) {
+                      pdfPath += ".pdf";
+                  }
+
+                  m_lastSaveDir = QFileInfo(pdfPath).absolutePath();
+                  saveSettings();
+
+                  const QString appTitleWithVer = QString("АМП %1").arg(kAppVersion);
+                  QPdfWriter writer(pdfPath);
+                  writer.setPageSize(QPageSize(QPageSize::A4));
+                  writer.setPageOrientation(QPageLayout::Portrait);
+                  writer.setResolution(300);
+                  writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+                  writer.setTitle("Протокол морфометрического анализа — " + appTitleWithVer);
+                  writer.setCreator(appTitleWithVer);
+
+
+                  if (!renderPdfReport(&writer, opts)) {
+                      QMessageBox::warning(this, "Ошибка экспорта PDF", "Не удалось сформировать PDF-файл:\n" + pdfPath);
+                      return;
+                  }
+
+                  setTopConsoleText("Отчёт успешно сохранён в PDF: " + QFileInfo(pdfPath).fileName());
+
+                  if (opts.openAfterSave) {
+                      QDesktopServices::openUrl(QUrl::fromLocalFile(pdfPath));
+                  }
+              }
+
+              bool MainWindow::renderPdfReport(QPagedPaintDevice *device, const PdfReportOptions &opts) const
+              {
+                  if (!device || !m_lastAnalysis.valid || m_lastAnalysis.fullGroups < 2) return false;
+
+                  QPainter p;
+                  if (!p.begin(device)) return false;
+
+                  p.setRenderHint(QPainter::Antialiasing, true);
+                  p.setRenderHint(QPainter::TextAntialiasing, true);
+                  p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+                  const double dpi = device->logicalDpiX() > 0 ? device->logicalDpiX() : 300.0;
+                  auto mm = [dpi](double v) -> double { return v * dpi / 25.4; };
+
+                  const QRectF pageRect = device->pageLayout().fullRectPixels(qRound(dpi));
+                  const double marginL = mm(14.0);
+                  const double marginR = mm(14.0);
+                  const double marginT = mm(14.0);
+                  const double marginB = mm(15.0);
+                  const double contentW = pageRect.width() - marginL - marginR;
+                  const double headerBottomY = marginT + mm(10.0);
+                  const double footerTopY = pageRect.height() - marginB - mm(7.0);
+
+                  // Печатная светлая палитра
+                  const QColor colInk("#0F172A");
+                  const QColor colSubText("#475569");
+                  const QColor colAccent("#1D4ED8");
+                  const QColor colHeaderBg("#F1F5F9");
+                  const QColor colAltRow("#F8FAFC");
+                  const QColor colBorder("#CBD5E1");
+                  const QColor colDarkBorder("#94A3B8");
+
+                  auto makeFont = [](double ptSize, bool bold = false, bool italic = false) -> QFont {
+                      QFont f("Arial");
+                      f.setPointSizeF(ptSize);
+                      f.setBold(bold);
+                      f.setItalic(italic);
+                      return f;
+                  };
+
+                  const QString appTitleWithVer = QString("АМП %1").arg(kAppVersion);
+                  const QString generatedDateStr = QDateTime::currentDateTime().toString("dd.MM.yyyy HH:mm");
+                  const AnalysisResult &res = m_lastAnalysis;
+
+
+                  // Предварительный подсчёт общего числа страниц для колонтитулов («Страница X из Y»)
+                  int totalPages = 0;
+                  if (opts.includeSummary) totalPages++;
+                  if (opts.includeCharts)  totalPages++;
+                  if (opts.includeBreeds)  totalPages++;
+                  if (opts.includeSamples) {
+                      double usedWEst = mm(13.0 + 28.0)
+                                      + (res.canCalcDsa ? mm(32.0) : 0.0)
+                                      + (res.canCalcHi ? mm(28.0) : 0.0)
+                                      + (res.hasProboscis ? mm(28.0) : 0.0);
+                      double breedColWEst = qMax(mm(31.0), contentW - usedWEst - mm(4.0));
+                      QFont estFont = makeFont(8.2, false);
+                      QFontMetricsF estFm(estFont, device);
+
+                      int simPages = 1;
+                      double simY = headerBottomY + mm(3.0 + 7.5 + 9.0);
+                      for (int g = 0; g < res.fullGroups; ++g) {
+                          QRectF br = estFm.boundingRect(
+                              QRectF(0, 0, breedColWEst, mm(40.0)),
+                              Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+                              res.sampleBreedLabels[g]
+                          );
+                          double rH = qMax(mm(5.6), br.height() + mm(2.0));
+                          if (simY + rH > footerTopY - mm(3.0)) {
+                              simPages++;
+                              simY = headerBottomY + mm(3.0 + 7.5 + 9.0);
+                          }
+                          simY += rH;
+                      }
+                      if (simY + mm(12.0) > footerTopY - mm(2.0)) {
+                          simPages++;
+                      }
+                      totalPages += simPages;
+                  }
+
+                  if (totalPages == 0) {
+                      p.end();
+                      return false;
+                  }
+
+                  int pageNum = 0;
+                  auto beginPage = [&](bool isFirstPage) -> double {
+                      if (pageNum > 0) {
+                          device->newPage();
+                      }
+                      pageNum++;
+
+                      // Верхний колонтитул (на всех страницах, кроме первой)
+                      if (!isFirstPage) {
+                          p.setFont(makeFont(8.5, false));
+                          p.setPen(colSubText);
+                          p.drawText(QRectF(marginL, marginT, contentW * 0.65, mm(6.0)),
+                                     Qt::AlignLeft | Qt::AlignVCenter,
+                                     appTitleWithVer + " — Протокол морфометрического анализа пчёл");
+                          p.drawText(QRectF(marginL + contentW * 0.65, marginT, contentW * 0.35, mm(6.0)),
+                                     Qt::AlignRight | Qt::AlignVCenter,
+                                     generatedDateStr);
+                          p.setPen(QPen(colBorder, mm(0.25)));
+                          p.drawLine(QPointF(marginL, marginT + mm(7.5)), QPointF(marginL + contentW, marginT + mm(7.5)));
+                      }
+
+                      // Нижний колонтитул на каждой странице
+                      p.setPen(QPen(colBorder, mm(0.25)));
+                      p.drawLine(QPointF(marginL, footerTopY), QPointF(marginL + contentW, footerTopY));
+                      p.setFont(makeFont(8.5, false));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(marginL, footerTopY + mm(1.2), contentW * 0.65, mm(5.5)),
+                                 Qt::AlignLeft | Qt::AlignVCenter,
+                                 "Сформировано в программе " + appTitleWithVer);
+
+                      p.drawText(QRectF(marginL + contentW * 0.65, footerTopY + mm(1.2), contentW * 0.35, mm(5.5)),
+                                 Qt::AlignRight | Qt::AlignVCenter,
+                                 QString("Страница %1 из %2").arg(pageNum).arg(totalPages));
+
+                      return isFirstPage ? marginT : (headerBottomY + mm(3.0));
+                  };
+
+                  auto drawStatusBadge = [&](const QRectF &cellRect, const QString &text, int level) {
+                      QColor bg = Qt::white;
+                      QColor fg = colInk;
+                      if (level == 1)      { bg = QColor("#DCFCE7"); fg = QColor("#14532D"); }
+                      else if (level == 2) { bg = QColor("#ECFCCB"); fg = QColor("#365314"); }
+                      else if (level == 3) { bg = QColor("#FEF3C7"); fg = QColor("#78350F"); }
+                      else if (level == 4) { bg = QColor("#FEE2E2"); fg = QColor("#7F1D1D"); }
+
+                      if (level > 0) {
+                          p.fillRect(cellRect.adjusted(mm(0.3), mm(0.3), -mm(0.3), -mm(0.3)), bg);
+                      }
+                      p.setFont(makeFont(8.5, level > 0));
+                      p.setPen(fg);
+                      QString oneLine = text;
+                      oneLine.replace('\n', ' ');
+                      p.drawText(cellRect.adjusted(mm(1.5), 0, -mm(1.5), 0), Qt::AlignCenter | Qt::TextWordWrap, oneLine);
+                  };
+
+                  // =========================================================================
+                  // РАЗДЕЛ 1: СВОДНЫЙ ПАСПОРТ ПРОБЫ И ОЦЕНКА ПО МЕТОДИКЕ А. КАРТАШЕВА
+                  // =========================================================================
+                  if (opts.includeSummary) {
+                      double curY = beginPage(true);
+
+                      // Шапка с логотипом
+                      QPixmap logoPm(":/Images/3.png");
+                      double logoSize = mm(15.0);
+                      if (!logoPm.isNull()) {
+                          p.drawPixmap(QRectF(marginL, curY, logoSize, logoSize), logoPm, logoPm.rect());
+                      }
+
+                      double titleX = marginL + (logoPm.isNull() ? 0.0 : (logoSize + mm(4.0)));
+                      double titleW = contentW - (titleX - marginL);
+
+                      p.setFont(makeFont(15.0, true));
+                      p.setPen(colInk);
+                      p.drawText(QRectF(titleX, curY, titleW, mm(8.0)),
+                                 Qt::AlignLeft | Qt::AlignVCenter,
+                                 "ПРОТОКОЛ МОРФОМЕТРИЧЕСКОГО АНАЛИЗА");
+
+                      p.setFont(makeFont(9.5, false));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(titleX, curY + mm(8.2), titleW, mm(5.5)),
+                                 Qt::AlignLeft | Qt::AlignVCenter,
+                                 QString("Дата формирования: %1   •   Программа: %2").arg(generatedDateStr, appTitleWithVer));
+
+
+                      curY += mm(17.5);
+                      p.setPen(QPen(colAccent, mm(0.6)));
+                      p.drawLine(QPointF(marginL, curY), QPointF(marginL + contentW, curY));
+                      curY += mm(4.0);
+
+                      // Блок метаданных исследования
+                      const QString schemeText = m_schemeCombo ? m_schemeCombo->currentText() : "8 меток без хоботка";
+                      const QString dpiStr = (m_imageDpiX > 0.0)
+                              ? QString("%1 × %2 dpi").arg(qRound(m_imageDpiX)).arg(qRound(m_imageDpiY))
+                              : "не задано";
+
+                      QVector<QPair<QString, QString>> metaRows;
+                      metaRows.append({ "Исследуемый файл:", buildReportSourceDescription() });
+                      metaRows.append({ "Схема разметки / DPI:", QString("%1   |   Разрешение: %2   |   Исследовано образцов: %3 шт.")
+                                        .arg(schemeText, dpiStr).arg(res.fullGroups) });
+                      if (!opts.noteText.isEmpty()) {
+                          metaRows.append({ "Примечание / Семья:", opts.noteText });
+                      }
+
+                      double metaBoxH = metaRows.size() * mm(5.8) + mm(3.0);
+                      QRectF metaBox(marginL, curY, contentW, metaBoxH);
+                      p.setPen(QPen(colBorder, mm(0.25)));
+                      p.setBrush(colAltRow);
+                      p.drawRoundedRect(metaBox, mm(1.5), mm(1.5));
+
+                      double my = curY + mm(1.5);
+                      for (const auto &mr : metaRows) {
+                          p.setFont(makeFont(9.0, true));
+                          p.setPen(colSubText);
+                          p.drawText(QRectF(marginL + mm(3.0), my, mm(44.0), mm(5.8)),
+                                     Qt::AlignLeft | Qt::AlignVCenter, mr.first);
+
+                          p.setFont(makeFont(9.0, false));
+                          p.setPen(colInk);
+                          p.drawText(QRectF(marginL + mm(48.0), my, contentW - mm(51.0), mm(5.8)),
+                                     Qt::AlignLeft | Qt::AlignVCenter, mr.second);
+                          my += mm(5.8);
+                      }
+                      curY += metaBoxH + mm(4.5);
+
+                      // Карточка итогового заключения (превалирующая порода + балл Карташева)
+                      QString prevBreedName = "Помесная группа (не идентифицирована)";
+                      QString prevBreedLat;
+                      QColor breedBadgeCol("#64748B");
+                      if (res.prevailingBreedIdx >= 0 && res.prevailingBreedIdx < m_breedStandards.size()) {
+                          const BreedStandard &pb = m_breedStandards[res.prevailingBreedIdx];
+                          prevBreedName = pb.name;
+                          prevBreedLat  = pb.latinName;
+                          breedBadgeCol = pb.color;
+                      }
+
+                      QString verdictText;
+                      QColor verdictBg, verdictFg;
+                      if (res.totalScore >= 17) {
+                          verdictText = "Рекомендуется в качестве родоначальницы линии";
+                          verdictBg = QColor("#DCFCE7"); verdictFg = QColor("#14532D");
+                      } else if (res.totalScore >= 15) {
+                          verdictText = "Рекомендуется как одна из семей репродуктора маток";
+                          verdictBg = QColor("#DCFCE7"); verdictFg = QColor("#14532D");
+                      } else if (res.totalScore >= 10) {
+                          verdictText = "Семья пригодна для дальнейшей селекции";
+                          verdictBg = QColor("#FEF3C7"); verdictFg = QColor("#78350F");
+                      } else if (res.totalScore >= 5) {
+                          verdictText = "Вывод маток для собственных нужд пасеки";
+                          verdictBg = QColor("#FEF3C7"); verdictFg = QColor("#78350F");
+                      } else {
+                          verdictText = "Семья не пригодна для вывода маток";
+                          verdictBg = QColor("#FEE2E2"); verdictFg = QColor("#7F1D1D");
+                      }
+
+                      double cardH = mm(23.0);
+                      QRectF summaryCard(marginL, curY, contentW, cardH);
+                      p.setPen(QPen(colDarkBorder, mm(0.3)));
+                      p.setBrush(Qt::white);
+                      p.drawRoundedRect(summaryCard, mm(1.8), mm(1.8));
+
+                      // Левая цветная полоса породы
+                      p.setPen(Qt::NoPen);
+                      p.setBrush(breedBadgeCol);
+                      p.drawRect(QRectF(marginL + mm(0.3), curY + mm(0.3), mm(2.2), cardH - mm(0.6)));
+
+                      // Левая часть карточки: порода
+                      double leftCardW = contentW * 0.56;
+                      p.setFont(makeFont(8.0, true));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(marginL + mm(5.0), curY + mm(1.5), leftCardW, mm(6.0)),
+                                 Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, "ПРЕВАЛИРУЮЩАЯ ПОРОДА И ВЕРОЯТНОСТНОЕ СООТВЕТСТВИЕ");
+
+
+                      p.setFont(makeFont(11.5, true));
+                      p.setPen(colInk);
+                      p.drawText(QRectF(marginL + mm(5.0), curY + mm(6.5), leftCardW, mm(6.5)),
+                                 Qt::AlignLeft | Qt::AlignVCenter,
+                                 QString("%1 — %2 %").arg(prevBreedName).arg(res.prevailingPct, 0, 'f', 2));
+
+                      if (!prevBreedLat.isEmpty()) {
+                          p.setFont(makeFont(9.0, false, true));
+                          p.setPen(colSubText);
+                          p.drawText(QRectF(marginL + mm(5.0), curY + mm(13.2), leftCardW, mm(5.0)),
+                                     Qt::AlignLeft | Qt::AlignVCenter, prevBreedLat);
+                      }
+
+                      // Разделитель внутри карточки
+                      double divX = marginL + leftCardW + mm(3.0);
+                      p.setPen(QPen(colBorder, mm(0.25)));
+                      p.drawLine(QPointF(divX, curY + mm(2.5)), QPointF(divX, curY + cardH - mm(2.5)));
+
+                      // Правая часть карточки: итоговый балл и вердикт
+                      double rightCardX = divX + mm(3.0);
+                      double rightCardW = contentW - (rightCardX - marginL) - mm(3.0);
+                      p.setFont(makeFont(7.8, true));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(rightCardX, curY + mm(1.5), rightCardW, mm(6.0)),
+                                 Qt::AlignCenter | Qt::TextWordWrap, "ИТОГОВАЯ ОЦЕНКА (МЕТОДИКА А. КАРТАШЕВА)");
+
+                      p.setFont(makeFont(12.5, true));
+                      p.setPen(colAccent);
+                      p.drawText(QRectF(rightCardX, curY + mm(7.2), rightCardW, mm(6.0)),
+                                 Qt::AlignCenter, QString("%1 баллов").arg(res.totalScore));
+
+
+                      QRectF vBadge(rightCardX, curY + mm(13.8), rightCardW, mm(6.8));
+                      p.setPen(Qt::NoPen);
+                      p.setBrush(verdictBg);
+                      p.drawRoundedRect(vBadge, mm(1.2), mm(1.2));
+                      p.setFont(makeFont(8.0, true));
+                      p.setPen(verdictFg);
+                      p.drawText(vBadge, Qt::AlignCenter | Qt::TextWordWrap, verdictText);
+
+                      curY += cardH + mm(5.0);
+
+                      // Таблица 1: Сводная статистика промеров
+                      p.setFont(makeFont(10.5, true));
+                      p.setPen(colInk);
+                      p.drawText(QRectF(marginL, curY, contentW, mm(6.0)),
+                                 Qt::AlignLeft | Qt::AlignVCenter, "1. Сводные статистические показатели выборки");
+                      curY += mm(6.5);
+
+                      struct StatCol { QString title; ColumnStats st; int dec; };
+                      QVector<StatCol> statCols;
+                      statCols.append({ "Кубитальный индекс (Ci)", res.statCi, 3 });
+                      if (res.canCalcDsa) statCols.append({ "Дискоидальное смещение (DsA, °)", res.statDsa, 2 });
+                      if (res.canCalcHi)  statCols.append({ "Гантельный индекс (Hi)", res.statHi, 3 });
+                      if (res.hasProboscis) {
+                          statCols.append({ res.probInMm ? "Длина хоботка (Dh, мм)" : "Длина хоботка (px)", res.statProb, 2 });
+                      }
+
+                      double firstColW = mm(56.0);
+                      double otherColW = (contentW - firstColW) / qMax(1, statCols.size());
+                      double sRowH = mm(6.2);
+
+                      const QStringList statRowNames = {
+                          "Показатель",
+                          "Среднее значение (M)",
+                          "Среднее квадратичное отклонение (σ)",
+                          "Коэффициент вариации (Cv, %)",
+                          "Доверительный интервал 95% (min)",
+                          "Доверительный интервал 95% (max)"
+                      };
+
+                      for (int r = 0; r < statRowNames.size(); ++r) {
+                          bool isHdr = (r == 0);
+                          QRectF rowRect(marginL, curY, contentW, sRowH);
+                          p.fillRect(rowRect, isHdr ? colHeaderBg : ((r % 2 == 0) ? colAltRow : Qt::white));
+                          p.setPen(QPen(colBorder, mm(0.22)));
+                          p.drawRect(rowRect);
+
+                          p.setFont(makeFont(8.5, isHdr));
+                          p.setPen(colInk);
+                          p.drawText(QRectF(marginL + mm(2.0), curY, firstColW - mm(3.0), sRowH),
+                                     isHdr ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter),
+                                     statRowNames[r]);
+
+                          for (int c = 0; c < statCols.size(); ++c) {
+                              double cx = marginL + firstColW + c * otherColW;
+                              p.drawLine(QPointF(cx, curY), QPointF(cx, curY + sRowH));
+
+                              QString cellVal;
+                              if (isHdr) {
+                                  cellVal = statCols[c].title;
+                              } else {
+                                  const ColumnStats &st = statCols[c].st;
+                                  int d = statCols[c].dec;
+                                  if (r == 1)      cellVal = QString::number(st.mean, 'f', d);
+                                  else if (r == 2) cellVal = QString::number(st.stdDev, 'f', d);
+                                  else if (r == 3) cellVal = QString::number(st.cv, 'f', 2) + " %";
+                                  else if (r == 4) cellVal = QString::number(st.ciMin, 'f', d);
+                                  else if (r == 5) cellVal = QString::number(st.ciMax, 'f', d);
+                              }
+
+                              p.drawText(QRectF(cx + mm(1.0), curY, otherColW - mm(2.0), sRowH),
+                                         Qt::AlignCenter | Qt::TextWordWrap, cellVal);
+                          }
+                          curY += sRowH;
+                      }
+                      curY += mm(5.5);
+
+                      // Таблица 2: Комплексная оценка по методике А. Карташева
+                      p.setFont(makeFont(10.5, true));
+                      p.setPen(colInk);
+                      p.drawText(QRectF(marginL, curY, contentW, mm(6.0)),
+                                 Qt::AlignLeft | Qt::AlignVCenter, "2. Комплексная оценка семьи по методике А. Карташева");
+                      curY += mm(6.5);
+
+                      struct KartRow { QString name; QString val; QString score; int status; bool bold; };
+                      QVector<KartRow> kRows;
+                      kRows.append({ "Показатель", "Значение / Заключение", "Баллы", 0, true });
+                      kRows.append({ "Количество исследованных образцов", QString("%1 шт.").arg(res.fullGroups), "—", 0, false });
+                      kRows.append({ "Неидентифицированные (помесные) образцы",
+                                     QString("%1 шт. (%2 %)").arg(res.hybridCount).arg(res.hybridPct, 0, 'f', 1),
+                                     QString::number(res.scoreHybrid), 0, false });
+                      kRows.append({ "Вероятностное соответствие превалирующей породе",
+                                     QString("%1 (%2 %)").arg(prevBreedName).arg(res.prevailingPct, 0, 'f', 2),
+                                     QString::number(res.scorePrevailing), 0, false });
+                      kRows.append({ "Целостность семьи по кубитальному индексу", res.textCiIntegrity,
+                                     QString::number(res.scoreCiIntegrity), res.statusCiIntegrity, false });
+                      kRows.append({ "Целостность семьи по гантельному индексу", res.textHiIntegrity,
+                                     res.canCalcHi ? QString::number(res.scoreHiIntegrity) : "—",
+                                     res.canCalcHi ? res.statusHiIntegrity : 0, false });
+                      kRows.append({ "Степень гибридизации по кубитальному индексу", res.textHybCi,
+                                     QString::number(res.scoreHybCi), res.statusHybCi, false });
+                      kRows.append({ "Степень гибридизации по дискоидальному смещению", res.textHybDsa,
+                                     res.canCalcDsa ? QString::number(res.scoreHybDsa) : "—",
+                                     res.canCalcDsa ? res.statusHybDsa : 0, false });
+                      kRows.append({ "Степень гибридизации по гантельному индексу", res.textHybHi,
+                                     res.canCalcHi ? QString::number(res.scoreHybHi) : "—",
+                                     res.canCalcHi ? res.statusHybHi : 0, false });
+                      kRows.append({ "Итоговая сумма набранных баллов", verdictText,
+                                     QString::number(res.totalScore), 0, true });
+
+                      double kCol1W = contentW * 0.54;
+                      double kCol2W = contentW * 0.34;
+                      double kCol3W = contentW * 0.12;
+                      double kRowH  = mm(6.5);
+
+                      for (int r = 0; r < kRows.size(); ++r) {
+                          const KartRow &kr = kRows[r];
+                          bool isHdr = (r == 0);
+                          bool isTot = (r == kRows.size() - 1);
+                          QRectF rowRect(marginL, curY, contentW, kRowH);
+                          p.fillRect(rowRect, (isHdr || isTot) ? colHeaderBg : ((r % 2 == 0) ? colAltRow : Qt::white));
+                          p.setPen(QPen(colBorder, mm(0.22)));
+                          p.drawRect(rowRect);
+
+                          double x2 = marginL + kCol1W;
+                          double x3 = x2 + kCol2W;
+                          p.drawLine(QPointF(x2, curY), QPointF(x2, curY + kRowH));
+                          p.drawLine(QPointF(x3, curY), QPointF(x3, curY + kRowH));
+
+                          p.setFont(makeFont(8.5, kr.bold));
+                          p.setPen(colInk);
+                          p.drawText(QRectF(marginL + mm(2.0), curY, kCol1W - mm(3.0), kRowH),
+                                     isHdr ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter), kr.name);
+
+                          QRectF valRect(x2, curY, kCol2W, kRowH);
+                          if (kr.status > 0) {
+                              drawStatusBadge(valRect, kr.val, kr.status);
+                          } else {
+                              p.setFont(makeFont(8.5, kr.bold));
+                              p.setPen(colInk);
+                              p.drawText(valRect.adjusted(mm(1.5), 0, -mm(1.5), 0),
+                                         Qt::AlignCenter | Qt::TextWordWrap, kr.val);
+                          }
+
+                          p.setFont(makeFont(9.0, kr.bold));
+                          p.setPen(isTot ? colAccent : colInk);
+                          p.drawText(QRectF(x3, curY, kCol3W, kRowH), Qt::AlignCenter, kr.score);
+
+                          curY += kRowH;
+                      }
+
+                      // Если это единственная страница отчёта — ставим строку подписи внизу страницы
+                      if (!opts.includeSamples && !opts.includeBreeds && !opts.includeCharts) {
+                          double sigY = footerTopY - mm(10.0);
+                          p.setFont(makeFont(9.0, false));
+                          p.setPen(colInk);
+                          QString opText = opts.operatorName.isEmpty()
+                                  ? "Оператор / Селекционер: ___________________________     Подпись: _______________"
+                                  : QString("Оператор / Селекционер: %1     Подпись: _______________").arg(opts.operatorName);
+                          p.drawText(QRectF(marginL, sigY, contentW, mm(6.0)), Qt::AlignRight | Qt::AlignVCenter, opText);
+                      }
+                  }
+
+
+          // =========================================================================
+          // РАЗДЕЛ 2: ВЕКТОРНЫЕ ГРАФИКИ И ДИАГРАММЫ РАСПРЕДЕЛЕНИЯ
+          // =========================================================================
+          if (opts.includeCharts) {
+              double curY = beginPage(pageNum == 0);
+
+              p.setFont(makeFont(12.0, true));
+              p.setPen(colInk);
+              p.drawText(QRectF(marginL, curY, contentW, mm(7.0)),
+                         Qt::AlignLeft | Qt::AlignVCenter,
+                         "Графический анализ распределения признаков и породного состава");
+              curY += mm(8.5);
+
+              auto drawVectorHistogram = [&](const QRectF &box, const QString &title, const QVector<int> &hist, int metricIdx) {
+                  p.setPen(QPen(colBorder, mm(0.25)));
+                  p.setBrush(Qt::white);
+                  p.drawRoundedRect(box, mm(1.5), mm(1.5));
+
+                  p.setFont(makeFont(8.5, true));
+                  p.setPen(colInk);
+                  p.drawText(QRectF(box.left() + mm(2.0), box.top() + mm(1.2), box.width() - mm(4.0), mm(5.5)),
+                             Qt::AlignCenter, title);
+
+                  QRectF plot(box.left() + mm(8.5), box.top() + mm(7.5),
+                              box.width() - mm(11.0), box.height() - mm(13.5));
+                  if (plot.width() <= 10.0 || plot.height() <= 10.0 || hist.size() < 40) return;
+
+                  int maxC = 1;
+                  for (int v : hist) if (v > maxC) maxC = v;
+                  double yTop = maxC + 1.0;
+
+                  // Сетка
+                  p.setPen(QPen(QColor("#E2E8F0"), mm(0.2)));
+                  int yTicks = qMin(6, maxC + 1);
+                  for (int t = 0; t <= yTicks; ++t) {
+                      double yy = plot.bottom() - (double(t) / yTicks) * plot.height();
+                      p.drawLine(QPointF(plot.left(), yy), QPointF(plot.right(), yy));
+                      int tickVal = qRound((double(t) / yTicks) * yTop);
+                      p.setFont(makeFont(6.5, false));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(box.left() + mm(0.5), yy - mm(2.0), mm(7.0), mm(4.0)),
+                                 Qt::AlignRight | Qt::AlignVCenter, QString::number(tickVal));
+                      p.setPen(QPen(QColor("#E2E8F0"), mm(0.2)));
+                  }
+
+                  // Подсветка диапазона превалирующей породы (зелёная зона)
+                  if (res.prevailingBreedIdx >= 0 && res.prevailingBreedIdx < m_breedStandards.size()) {
+                      static const double cMaxCi[40] = {
+                          0.76,0.81,0.87,0.93,1.00,1.07,1.14,1.22,1.31,1.40,1.50,1.61,1.73,1.86,2.00,2.16,2.33,2.53,2.75,3.00,
+                          3.29,3.62,4.00,4.45,5.00,5.67,6.50,7.57,9.00,9.63,10.30,11.02,11.79,12.62,13.50,14.45,15.46,16.54,17.70,18.94
+                      };
+                      static const double cMaxDsa[40] = {
+                          -20.28,-19.27,-18.27,-17.28,-16.29,-15.31,-14.33,-13.36,-12.39,-11.42,-10.46,-9.50,-8.54,-7.59,-6.63,
+                          -5.68,-4.73,-3.78,-2.84,-1.89,-0.95,0.00,0.95,1.89,2.84,3.78,4.73,5.68,6.63,7.59,8.54,9.50,10.46,
+                          11.42,12.39,13.36,14.33,15.31,16.29,17.28
+                      };
+                      static const double cMaxHi[40] = {
+                          0.538,0.553,0.568,0.584,0.600,0.616,0.630,0.648,0.666,0.685,0.704,0.724,0.744,0.765,0.786,0.807,
+                          0.829,0.852,0.875,0.899,0.923,0.948,0.974,1.000,1.027,1.053,1.083,1.113,1.143,1.174,1.206,1.239,
+                          1.272,1.308,1.344,1.381,1.420,1.458,1.497,1.537
+                      };
+                      const BreedStandard &pb = m_breedStandards[res.prevailingBreedIdx];
+                      double sMin = (metricIdx == 0) ? pb.ciMin : (metricIdx == 1 ? pb.dsaMin : pb.hiMin);
+                      double sMax = (metricIdx == 0) ? pb.ciMax : (metricIdx == 1 ? pb.dsaMax : pb.hiMax);
+                      const double *arr = (metricIdx == 0) ? cMaxCi : (metricIdx == 1) ? cMaxDsa : cMaxHi;
+                      int iLow = 0, iHigh = 39;
+                      for (int i = 0; i < 40; ++i) { if (sMin <= arr[i]) { iLow = i; break; } }
+                      for (int i = 0; i < 40; ++i) { if (sMax <= arr[i]) { iHigh = i; break; } }
+
+                      double colW = plot.width() / 40.0;
+                      QRectF greenZone(plot.left() + iLow * colW, plot.top(), (iHigh - iLow + 1) * colW, plot.height());
+                      p.fillRect(greenZone, QColor(34, 197, 94, 48));
+                  }
+
+                  // Столбцы гистограммы
+                  double colW = plot.width() / 40.0;
+                  for (int i = 0; i < 40; ++i) {
+                      if (hist[i] <= 0) continue;
+                      double barH = (hist[i] / yTop) * plot.height();
+                      QRectF barR(plot.left() + i * colW + colW * 0.12,
+                                  plot.bottom() - barH,
+                                  colW * 0.76,
+                                  barH);
+                      p.setPen(QPen(QColor("#1D4ED8"), mm(0.15)));
+                      p.setBrush(QColor(59, 130, 246, 175));
+                      p.drawRect(barR);
+                  }
+
+                  // Огибающая кривая
+                  QPainterPath curve;
+                  for (int i = 0; i < 40; ++i) {
+                      double cx = plot.left() + (i + 0.5) * colW;
+                      double cy = plot.bottom() - (hist[i] / yTop) * plot.height();
+                      if (i == 0) curve.moveTo(cx, cy);
+                      else curve.lineTo(cx, cy);
+                  }
+                  p.setPen(QPen(QColor("#D97706"), mm(0.45), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                  p.setBrush(Qt::NoBrush);
+                  p.drawPath(curve);
+
+                  p.setPen(QPen(colDarkBorder, mm(0.25)));
+                  p.drawRect(plot);
+
+                  p.setFont(makeFont(6.5, false));
+                  p.setPen(colSubText);
+                  for (int cls : { 1, 10, 20, 30, 40 }) {
+                      double tx = plot.left() + (cls - 0.5) * colW;
+                      p.drawText(QRectF(tx - mm(4.0), plot.bottom() + mm(0.5), mm(8.0), mm(4.5)),
+                                 Qt::AlignCenter, QString::number(cls));
+                  }
+              };
+
+              // Ряд 1: Гистограммы распределений (Ci, DsA, Hi)
+              double row1H = mm(62.0);
+              int histCount = 1 + (res.canCalcDsa ? 1 : 0) + (res.canCalcHi ? 1 : 0);
+              double histGap = mm(3.0);
+              double histW = (contentW - histGap * (histCount - 1)) / histCount;
+
+              double hx = marginL;
+              drawVectorHistogram(QRectF(hx, curY, histW, row1H), "Кубитальный индекс (Ci)", res.histCi, 0);
+              hx += histW + histGap;
+              if (res.canCalcDsa) {
+                  drawVectorHistogram(QRectF(hx, curY, histW, row1H), "Дискоидальное смещение (DsA)", res.histDsA, 1);
+                  hx += histW + histGap;
+              }
+              if (res.canCalcHi) {
+                  drawVectorHistogram(QRectF(hx, curY, histW, row1H), "Гантельный индекс (Hi)", res.histHi, 2);
+              }
+              curY += row1H + mm(4.5);
+
+              // Ряд 2: Породный состав семьи (кольцевые векторные диаграммы с легендой)
+              auto drawCompositionCard = [&](const QRectF &box, const QString &title, bool probabilistic) {
+                  p.setPen(QPen(colBorder, mm(0.25)));
+                  p.setBrush(Qt::white);
+                  p.drawRoundedRect(box, mm(1.5), mm(1.5));
+
+                  p.setFont(makeFont(8.8, true));
+                  p.setPen(colInk);
+                  p.drawText(QRectF(box.left() + mm(3.0), box.top() + mm(1.5), box.width() - mm(6.0), mm(5.5)),
+                             Qt::AlignLeft | Qt::AlignVCenter, title);
+
+                  struct SliceItem { QString name; double pct; QColor col; };
+                  QVector<SliceItem> items;
+                  double knownSum = 0.0;
+                  if (!probabilistic) {
+                      for (int i = 0; i < m_breedStandards.size() && i < res.breedCounts.size(); ++i) {
+                          if (res.breedCounts[i] > 0) {
+                              double pct = std::floor(10000.0 * res.breedCounts[i] / res.fullGroups) / 100.0;
+                              knownSum += pct;
+                              items.append({ m_breedStandards[i].name, pct, m_breedStandards[i].color });
+                          }
+                      }
+                      if (res.hybridCount > 0) {
+                          items.append({ "Помесь", qMax(0.0, 100.0 - knownSum), m_samplePlotColor });
+                      }
+                  } else {
+                      for (int i = 0; i < m_breedStandards.size() && i < res.kartashevPct.size(); ++i) {
+                          double pct = res.kartashevPct[i];
+                          if (pct > 0.0) {
+                              knownSum += pct;
+                              items.append({ m_breedStandards[i].name, pct, m_breedStandards[i].color });
+                          }
+                      }
+                      if (knownSum < 99.99) {
+                          items.append({ "Помесь", qMax(0.0, 100.0 - knownSum), m_samplePlotColor });
+                      }
+                  }
+
+                  double pieD = qMin(box.height() - mm(11.0), box.width() * 0.36);
+                  QRectF pieRect(box.left() + mm(4.0), box.top() + mm(8.0) + ((box.height() - mm(10.0) - pieD) * 0.5),
+                                 pieD, pieD);
+                  double startAngle = 90.0 * 16.0;
+                  for (const SliceItem &it : items) {
+                      double spanAngle = -(it.pct / 100.0) * 360.0 * 16.0;
+                      p.setPen(QPen(Qt::white, mm(0.35)));
+                      p.setBrush(it.col);
+                      p.drawPie(pieRect, qRound(startAngle), qRound(spanAngle));
+                      startAngle += spanAngle;
+                  }
+                  double holeD = pieD * 0.44;
+                  QRectF holeRect(pieRect.center().x() - holeD * 0.5, pieRect.center().y() - holeD * 0.5, holeD, holeD);
+                  p.setPen(Qt::NoPen);
+                  p.setBrush(Qt::white);
+                  p.drawEllipse(holeRect);
+
+                  double legX = pieRect.right() + mm(3.5);
+                  double legW = box.right() - legX - mm(2.5);
+                  double legY = box.top() + mm(8.0);
+                  double textAreaW = qMax(mm(15.0), legW - mm(4.5));
+                  QFont legFont = makeFont(7.4, false);
+                  p.setFont(legFont);
+                  QFontMetricsF legFm(legFont, device);
+
+                  for (const SliceItem &it : items) {
+                      const QString labelText = QString("%1 — %2%").arg(it.name).arg(it.pct, 0, 'f', 2);
+                      QRectF textBounds = legFm.boundingRect(
+                          QRectF(0, 0, textAreaW, mm(40.0)),
+                          Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                          labelText
+                      );
+                      double itemH = qMax(legFm.lineSpacing(), textBounds.height()) + mm(1.2);
+                      if (legY + itemH > box.bottom() - mm(1.0)) break;
+
+                      p.setPen(QPen(colDarkBorder, mm(0.2)));
+                      p.setBrush(it.col);
+                      p.drawRect(QRectF(legX, legY + mm(0.7), mm(3.0), mm(3.0)));
+
+                      p.setPen(colInk);
+                      p.drawText(QRectF(legX + mm(4.2), legY, textAreaW, itemH + mm(3.0)),
+                                 Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                                 labelText);
+                      legY += itemH + mm(0.8);
+                  }
+
+
+              };
+
+              double row2H = mm(56.0);
+              double compGap = mm(4.0);
+              double compW = (contentW - compGap) * 0.5;
+              drawCompositionCard(QRectF(marginL, curY, compW, row2H), "Породный состав по особям (фактический)", false);
+              drawCompositionCard(QRectF(marginL + compW + compGap, curY, compW, row2H), "Породный состав по методике А. Карташева", true);
+              curY += row2H + mm(4.5);
+              // Ряд 3: Диаграммы рассеяния (DsA/Ci, DsA/Hi, Hi/Ci + при наличии хоботка Ci/Dh)
+              if (res.canCalcDsa) {
+                  auto drawVectorScatter = [&](const QRectF &box, const QString &title,
+                                               const QVector<double> &xv, const QVector<double> &yv,
+                                               const ColumnStats &sx, const ColumnStats &sy, int pairType) {
+                      p.save();
+                      p.setPen(QPen(colBorder, mm(0.25)));
+                      p.setBrush(QBrush(Qt::white));
+                      p.drawRoundedRect(box, mm(1.5), mm(1.5));
+
+                      p.setFont(makeFont(8.5, true));
+                      p.setPen(colInk);
+                      p.drawText(QRectF(box.left() + mm(2.0), box.top() + mm(1.2), box.width() - mm(4.0), mm(5.2)),
+                                 Qt::AlignCenter, title);
+
+                      QRectF plot(box.left() + mm(9.5), box.top() + mm(7.2),
+                                  box.width() - mm(12.0), box.height() - mm(13.0));
+                      int n = qMin(xv.size(), yv.size());
+                      if (n <= 0 || plot.width() <= 2.0 || plot.height() <= 2.0) {
+                          p.restore();
+                          return;
+                      }
+
+                      double minX = xv[0], maxX = xv[0];
+                      double minY = yv[0], maxY = yv[0];
+                      for (int i = 1; i < n; ++i) {
+                          minX = qMin(minX, xv[i]); maxX = qMax(maxX, xv[i]);
+                          minY = qMin(minY, yv[i]); maxY = qMax(maxY, yv[i]);
+                      }
+                      minX = qMin(minX, sx.ciMin); maxX = qMax(maxX, sx.ciMax);
+                      minY = qMin(minY, sy.ciMin); maxY = qMax(maxY, sy.ciMax);
+
+                      double spanX = maxX - minX;
+                      double spanY = maxY - minY;
+                      double padX = (spanX > 1e-6) ? (spanX * 0.16) : qMax(0.15, qAbs(minX) * 0.15);
+                      double padY = (spanY > 1e-6) ? (spanY * 0.16) : qMax(0.15, qAbs(minY) * 0.15);
+                      minX -= padX; maxX += padX;
+                      minY -= padY; maxY += padY;
+
+                      auto mapPt = [&](double vx, double vy) -> QPointF {
+                          double px = plot.left() + ((vx - minX) / qMax(1e-9, maxX - minX)) * plot.width();
+                          double py = plot.bottom() - ((vy - minY) / qMax(1e-9, maxY - minY)) * plot.height();
+                          return QPointF(px, py);
+                      };
+
+                      auto drawOutlineOnly = [&](const QRectF &r) {
+                          QPolygonF poly;
+                          poly << r.topLeft() << r.topRight() << r.bottomRight() << r.bottomLeft() << r.topLeft();
+                          p.drawPolyline(poly);
+                      };
+
+                      p.setPen(QPen(QColor("#E2E8F0"), mm(0.2)));
+                      for (int g = 1; g < 5; ++g) {
+                          double gx = plot.left() + (g / 5.0) * plot.width();
+                          double gy = plot.top() + (g / 5.0) * plot.height();
+                          p.drawLine(QPointF(gx, plot.top()), QPointF(gx, plot.bottom()));
+                          p.drawLine(QPointF(plot.left(), gy), QPointF(plot.right(), gy));
+                      }
+
+                      // Эталонные зоны пород (рисуем полилинией — заливка исключена)
+                      for (const BreedStandard &b : m_breedStandards) {
+                          double bx1 = 0, bx2 = 0, by1 = 0, by2 = 0;
+                          if (pairType == 0)      { bx1 = b.ciMin;   bx2 = b.ciMax;   by1 = b.dsaMin; by2 = b.dsaMax; }
+                          else if (pairType == 1) { bx1 = b.hiMin;   bx2 = b.hiMax;   by1 = b.dsaMin; by2 = b.dsaMax; }
+                          else if (pairType == 2) { bx1 = b.ciMin;   bx2 = b.ciMax;   by1 = b.hiMin;  by2 = b.hiMax; }
+                          else                    { bx1 = b.probMin; bx2 = b.probMax; by1 = b.ciMin;  by2 = b.ciMax; }
+                          QRectF zr = QRectF(mapPt(bx1, by1), mapPt(bx2, by2)).normalized().intersected(plot);
+                          if (zr.width() > 1.0 && zr.height() > 1.0) {
+                              QColor edgeCol = b.color.darker(115);
+                              p.setPen(QPen(edgeCol, mm(0.4), Qt::DashLine));
+                              drawOutlineOnly(zr);
+                          }
+                      }
+
+                      // Рамка 95% доверительного интервала и перекрестие среднего значения (M)
+                      QRectF ciR = QRectF(mapPt(sx.ciMin, sy.ciMin), mapPt(sx.ciMax, sy.ciMax)).normalized().intersected(plot);
+                      if (ciR.width() > 0.5 || ciR.height() > 0.5) {
+                          if (ciR.width() < mm(0.8)) ciR.adjust(-mm(0.4), 0, mm(0.4), 0);
+                          if (ciR.height() < mm(0.8)) ciR.adjust(0, -mm(0.4), 0, mm(0.4));
+                          p.setPen(QPen(QColor("#0F172A"), mm(0.45), Qt::SolidLine));
+                          drawOutlineOnly(ciR);
+                      }
+                      QPointF meanPt = mapPt(sx.mean, sy.mean);
+                      if (plot.contains(meanPt)) {
+                          double cr = mm(1.3);
+                          p.setPen(QPen(QColor("#DC2626"), mm(0.4)));
+                          p.drawLine(QPointF(meanPt.x() - cr, meanPt.y()), QPointF(meanPt.x() + cr, meanPt.y()));
+                          p.drawLine(QPointF(meanPt.x(), meanPt.y() - cr), QPointF(meanPt.x(), meanPt.y() + cr));
+                      }
+
+                      // Точки образцов
+                      for (int i = 0; i < n; ++i) {
+                          QPointF pt = mapPt(xv[i], yv[i]);
+                          if (plot.contains(pt)) {
+                              p.setPen(QPen(Qt::white, mm(0.25)));
+                              p.setBrush(QBrush(QColor("#1D4ED8")));
+                              p.drawEllipse(pt, mm(1.0), mm(1.0));
+                          }
+                      }
+
+                      p.setPen(QPen(colDarkBorder, mm(0.25)));
+                      drawOutlineOnly(plot);
+
+                      p.setFont(makeFont(6.5, false));
+                      p.setPen(colSubText);
+                      p.drawText(QRectF(plot.left(), plot.bottom() + mm(0.4), plot.width() * 0.5, mm(4.2)),
+                                 Qt::AlignLeft | Qt::AlignVCenter, QString::number(minX, 'f', 2));
+                      p.drawText(QRectF(plot.left() + plot.width() * 0.5, plot.bottom() + mm(0.4), plot.width() * 0.5, mm(4.2)),
+                                 Qt::AlignRight | Qt::AlignVCenter, QString::number(maxX, 'f', 2));
+                      p.drawText(QRectF(box.left() + mm(0.5), plot.top(), mm(8.2), mm(4.2)),
+                                 Qt::AlignRight | Qt::AlignTop, QString::number(maxY, 'f', 1));
+                      p.drawText(QRectF(box.left() + mm(0.5), plot.bottom() - mm(4.2), mm(8.2), mm(4.2)),
+                                 Qt::AlignRight | Qt::AlignBottom, QString::number(minY, 'f', 1));
+                      p.restore();
+                  };
+
+
+                  double row3H = qMax(mm(55.0), (footerTopY - curY) - mm(4.0));
+                  bool showDhScatter = (res.hasProboscis && res.probInMm);
+                  int scCount = 1 + (res.canCalcHi ? 2 : 0) + (showDhScatter ? 1 : 0);
+                  double scGap = mm(3.0);
+                  double scW = (contentW - scGap * (scCount - 1)) / scCount;
+
+                  double sxPos = marginL;
+                  drawVectorScatter(QRectF(sxPos, curY, scW, row3H), "Рассеяние DsA / Ci",
+                                    res.ciVals, res.dsaVals, res.statCi, res.statDsa, 0);
+                  sxPos += scW + scGap;
+
+                  if (res.canCalcHi) {
+                      drawVectorScatter(QRectF(sxPos, curY, scW, row3H), "Рассеяние DsA / Hi",
+                                        res.hiVals, res.dsaVals, res.statHi, res.statDsa, 1);
+                      sxPos += scW + scGap;
+
+                      drawVectorScatter(QRectF(sxPos, curY, scW, row3H), "Рассеяние Hi / Ci",
+                                        res.ciVals, res.hiVals, res.statCi, res.statHi, 2);
+                      sxPos += scW + scGap;
+                  }
+                  if (showDhScatter) {
+                      drawVectorScatter(QRectF(sxPos, curY, scW, row3H), "Рассеяние Ci / Dh",
+                                        res.probVals, res.ciVals, res.statProb, res.statCi, 3);
+                  }
+              }
+          }
+
+          // =========================================================================
+          // РАЗДЕЛ 3: СПРАВОЧНАЯ ТАБЛИЦА ЭТАЛОНОВ ПОРОД
+          // =========================================================================
+          if (opts.includeBreeds && !m_breedStandards.isEmpty()) {
+              p.setBrush(Qt::NoBrush);
+              double curY = beginPage(pageNum == 0);
+
+              p.setFont(makeFont(12.0, true));
+              p.setPen(colInk);
+              p.drawText(QRectF(marginL, curY, contentW, mm(7.0)),
+                         Qt::AlignLeft | Qt::AlignVCenter,
+                         "Справочная таблица используемых эталонов пород");
+              curY += mm(8.5);
+
+              QVector<double> bColW = {
+                  mm(10.0), // №
+                  contentW - mm(10.0 + 36.0 + 24.0 + 26.0 + 24.0 + 24.0),
+                  mm(36.0), // Латынь
+                  mm(24.0), // Ci
+                  mm(26.0), // DsA
+                  mm(24.0), // Hi
+                  mm(24.0)  // Dh
+              };
+              const QStringList bHdrs = {
+                  "№", "Порода пчёл", "Латинское название", "Ci", "DsA, °", "Hi", "Dh, мм"
+              };
+
+              double bHdrH = mm(7.5);
+              p.fillRect(QRectF(marginL, curY, contentW, bHdrH), Qt::white);
+              p.setPen(QPen(colDarkBorder, mm(0.25)));
+              p.drawRect(QRectF(marginL, curY, contentW, bHdrH));
+
+              double bx = marginL;
+              p.setFont(makeFont(8.5, true));
+              p.setPen(colInk);
+              for (int c = 0; c < bColW.size(); ++c) {
+                  if (c > 0) p.drawLine(QPointF(bx, curY), QPointF(bx, curY + bHdrH));
+                  p.drawText(QRectF(bx + mm(1.0), curY, bColW[c] - mm(2.0), bHdrH), Qt::AlignCenter, bHdrs[c]);
+                  bx += bColW[c];
+              }
+              curY += bHdrH;
+
+              const double minBRowH = mm(7.0);
+              for (int i = 0; i < m_breedStandards.size(); ++i) {
+                  const BreedStandard &b = m_breedStandards[i];
+                  QStringList vals = {
+                      QString::number(i + 1),
+                      b.name,
+                      b.latinName,
+                      QString("%1 – %2").arg(b.ciMin, 0, 'f', 2).arg(b.ciMax, 0, 'f', 2),
+                      QString("%1 – %2").arg(b.dsaMin, 0, 'f', 2).arg(b.dsaMax, 0, 'f', 2),
+                      QString("%1 – %2").arg(b.hiMin, 0, 'f', 3).arg(b.hiMax, 0, 'f', 3),
+                      QString("%1 – %2").arg(b.probMin, 0, 'f', 1).arg(b.probMax, 0, 'f', 1)
+                  };
+
+                  // Авторасчёт высоты строки по самому длинному тексту (название или латинское имя)
+                  double dynRowH = minBRowH;
+                  for (int c = 1; c <= 2; ++c) {
+                      QFont cellFont = makeFont(8.2, false, c == 2);
+                      QFontMetricsF fmCell(cellFont, device);
+                      double availW = qMax(mm(10.0), bColW[c] - mm(3.0));
+                      QRectF br = fmCell.boundingRect(
+                          QRectF(0, 0, availW, mm(60.0)),
+                          Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+                          vals[c]
+                      );
+                      dynRowH = qMax(dynRowH, br.height() + mm(2.6));
+                  }
+
+                  QRectF rRect(marginL, curY, contentW, dynRowH);
+                  p.fillRect(rRect, Qt::white);
+                  p.setPen(QPen(colBorder, mm(0.22)));
+                  p.drawRect(rRect);
+
+                  bx = marginL;
+                  for (int c = 0; c < bColW.size(); ++c) {
+                      if (c > 0) p.drawLine(QPointF(bx, curY), QPointF(bx, curY + dynRowH));
+                      p.setFont(makeFont(8.2, c == 0, c == 2));
+                      p.setPen(colInk);
+                      if (c == 1 || c == 2) {
+                          p.drawText(QRectF(bx + mm(1.5), curY, bColW[c] - mm(3.0), dynRowH),
+                                     Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, vals[c]);
+                      } else {
+                          p.drawText(QRectF(bx + mm(1.0), curY, bColW[c] - mm(2.0), dynRowH),
+                                     Qt::AlignCenter, vals[c]);
+                      }
+                      bx += bColW[c];
+                  }
+                  curY += dynRowH;
+              }
+
+          }
+
+          // =========================================================================
+          // РАЗДЕЛ 4: ВЕДОМОСТЬ ПОШТУЧНЫХ ПРОМЕРОВ ВСЕХ ОБРАЗЦОВ
+          // =========================================================================
+          if (opts.includeSamples) {
+              p.setBrush(Qt::NoBrush);
+              QStringList sHdrs;
+
+              QVector<double> sWidths;
+              sHdrs << "№";
+              sWidths << mm(13.0);
+
+              sHdrs << "Кубитальный\nиндекс (Ci)";
+              sWidths << mm(28.0);
+
+              if (res.canCalcDsa) {
+                  sHdrs << "Дискоидальное\nсмещение (DsA, °)";
+                  sWidths << mm(32.0);
+              }
+              if (res.canCalcHi) {
+                  sHdrs << "Гантельный\nиндекс (Hi)";
+                  sWidths << mm(28.0);
+              }
+              if (res.hasProboscis) {
+                  sHdrs << (res.probInMm ? "Длина\nхоботка (Dh, мм)" : "Длина\nхоботка (px)");
+                  sWidths << mm(28.0);
+              }
+
+              double usedW = 0.0;
+              for (double w : sWidths) usedW += w;
+              sHdrs << "Предполагаемая порода";
+              sWidths << qMax(mm(35.0), contentW - usedW);
+              const double hdrH = mm(9.0);
+              const double baseRowH = mm(5.6);
+              double curY = 0.0;
+
+              auto drawSamplesTableHeader = [&](bool isFirstTablePage) {
+                  curY = beginPage(pageNum == 0);
+                  p.setFont(makeFont(11.5, true));
+                  p.setPen(colInk);
+                  p.drawText(QRectF(marginL, curY, contentW, mm(6.5)),
+                             Qt::AlignLeft | Qt::AlignVCenter,
+                             isFirstTablePage
+                                 ? QString("Ведомость индивидуальных промеров образцов (%1 шт.)").arg(res.fullGroups)
+                                 : "Ведомость индивидуальных промеров образцов (продолжение)");
+                  curY += mm(7.5);
+
+                  QRectF hRect(marginL, curY, contentW, hdrH);
+                  p.fillRect(hRect, Qt::white);
+                  p.setBrush(Qt::NoBrush);
+                  p.setPen(QPen(colDarkBorder, mm(0.28)));
+                  p.drawRect(hRect);
+
+                  double sx = marginL;
+                  p.setFont(makeFont(8.2, true));
+                  for (int c = 0; c < sWidths.size(); ++c) {
+                      if (c > 0) {
+                          p.setPen(QPen(colDarkBorder, mm(0.28)));
+                          p.drawLine(QPointF(sx, curY), QPointF(sx, curY + hdrH));
+                      }
+                      p.setPen(colInk);
+                      p.drawText(QRectF(sx + mm(1.0), curY, sWidths[c] - mm(2.0), hdrH),
+                                 Qt::AlignCenter | Qt::TextWordWrap, sHdrs[c]);
+                      sx += sWidths[c];
+                  }
+                  curY += hdrH;
+              };
+
+              drawSamplesTableHeader(true);
+
+              QFont sampleFont = makeFont(8.2, false);
+              QFontMetricsF sampleFm(sampleFont, device);
+              double breedColW = qMax(mm(20.0), sWidths.last() - mm(4.0));
+
+              for (int g = 0; g < res.fullGroups; ++g) {
+                  QStringList rowVals;
+                  rowVals << QString::number(res.sampleNumbers[g]);
+                  rowVals << QString::number(res.ciVals[g], 'f', 3);
+                  if (res.canCalcDsa)   rowVals << QString::number(res.dsaVals[g], 'f', 2);
+                  if (res.canCalcHi)    rowVals << QString::number(res.hiVals[g], 'f', 3);
+                  if (res.hasProboscis) rowVals << QString::number(res.probVals[g], 'f', 2);
+                  rowVals << res.sampleBreedLabels[g];
+
+                  // Авторасчёт высоты строки для длинных названий пород в последнем столбце
+                  QRectF breedBounds = sampleFm.boundingRect(
+                      QRectF(0, 0, breedColW, mm(40.0)),
+                      Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+                      rowVals.last()
+                  );
+                  double curRowH = qMax(baseRowH, breedBounds.height() + mm(2.0));
+
+                  if (curY + curRowH > footerTopY - mm(3.0)) {
+                      drawSamplesTableHeader(false);
+                  }
+
+                  QRectF rRect(marginL, curY, contentW, curRowH);
+                  p.fillRect(rRect, Qt::white);
+                  p.setBrush(Qt::NoBrush);
+                  p.setPen(QPen(colBorder, mm(0.24)));
+                  p.drawRect(rRect);
+
+                  double sx = marginL;
+                  for (int c = 0; c < sWidths.size(); ++c) {
+                      if (c > 0) {
+                          p.setPen(QPen(colBorder, mm(0.24)));
+                          p.drawLine(QPointF(sx, curY), QPointF(sx, curY + curRowH));
+                      }
+                      bool isBreedCol = (c == sWidths.size() - 1);
+                      p.setFont(makeFont(8.2, c == 0));
+                      p.setPen(colInk);
+
+                      if (isBreedCol) {
+                          p.drawText(QRectF(sx + mm(2.0), curY, sWidths[c] - mm(4.0), curRowH),
+                                     Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, rowVals[c]);
+                      } else {
+                          p.drawText(QRectF(sx + mm(1.0), curY, sWidths[c] - mm(2.0), curRowH),
+                                     Qt::AlignCenter, rowVals[c]);
+                      }
+                      sx += sWidths[c];
+                  }
+                  curY += curRowH;
+              }
+
+              // Строка подписи оператора в конце ведомости
+
+              if (curY + mm(12.0) > footerTopY - mm(2.0)) {
+                  curY = beginPage(false);
+              } else {
+                  curY += mm(6.0);
+              }
+
+              p.setFont(makeFont(9.0, false));
+              p.setPen(colInk);
+              QString opText = opts.operatorName.isEmpty()
+                      ? "Оператор / Селекционер: ___________________________     Подпись: _______________"
+                      : QString("Оператор / Селекционер: %1     Подпись: _______________").arg(opts.operatorName);
+              p.drawText(QRectF(marginL, curY, contentW, mm(6.0)), Qt::AlignRight | Qt::AlignVCenter, opText);
+
+          }
+
+          p.end();
+          return true;
+      }
+
+
+
+
 

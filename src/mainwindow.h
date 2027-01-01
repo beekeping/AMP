@@ -297,7 +297,19 @@ struct UndoSnapshot {
     QVector<UndoSampleState> samples;
 };
 
+struct PdfReportOptions {
+    QString noteText;
+    QString operatorName;
+    bool includeSummary = true;
+    bool includeCharts = true;
+    bool includeBreeds = false;
+    bool includeSamples = true;
+    bool openAfterSave = true;
+};
+
+class QPagedPaintDevice;
 class AnalysisChartsWidget;
+
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -357,8 +369,12 @@ private slots:
     void updateSampleBadges();
     void undo();
     void redo();
+    void exportReportToPdf();
 
 private:
+    bool renderPdfReport(QPagedPaintDevice *device, const PdfReportOptions &opts) const;
+    QString buildReportSourceDescription() const;
+
     void setupActions();
     void setupMenuBar();
     void setupToolBar();
@@ -375,7 +391,7 @@ private:
     QAction *m_aboutAct = nullptr;
     QAction *m_helpAct = nullptr;
     QDialog *m_helpDialog = nullptr;
-    static constexpr const char *kAppVersion = "1.0.0";
+    static constexpr const char *kAppVersion = "1.0.1";// версия программы
     static constexpr const char *kGithubRepo = "beekeping/AMP";
     void cleanupOldExecutable();
     void downloadAndInstallUpdate(const QString &downloadUrl, const QString &newVersion);
@@ -575,6 +591,8 @@ private:
     QWidget *m_leftResWidget = nullptr;
     QWidget *m_rightResWidget = nullptr;
     QLabel *m_resultsTitleLabel = nullptr;
+    QPushButton *m_exportPdfBtn = nullptr;
+
     QByteArray m_savedSplitterState;
     int m_fullscreenResultsTable = 0; // 0 = предпросмотр (обе таблицы), 1 = левая на весь экран, 2 = правая на весь экран
     QTableWidget *m_resizingTable = nullptr;
@@ -623,7 +641,9 @@ private:
     QAction *m_openAct = nullptr;
     QAction *m_saveAct = nullptr;
     QAction *m_saveAsAct = nullptr;
+    QAction *m_exportPdfAct = nullptr;
     QAction *m_undoAct = nullptr;
+
     QAction *m_redoAct = nullptr;
     QAction *m_exitAct = nullptr;
 
